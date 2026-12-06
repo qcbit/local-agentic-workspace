@@ -103,9 +103,113 @@ When configuring your memory or token limits for local models, refer to this tab
 
 | Model (Ollama Tag) | Parameters | Native Context Window | Recommended `maxTokens` Setting |
 | --- | --- | --- | --- |
-| `qwen3.8:latest` | 27B | 256,000 | 128000 |
+| `qwen3.8:latest` | 27.3B | 262,144 | 65536 |
+| `qwen4-35b-a3b:ud-iq4_xs` | 35B (3B active, MoE) | 1,048,576 | 65536 |
 
 *(Note: Cloud models like Google Gemini support context windows up to 1,048,576 tokens).*
+
+### Why the Recommended Setting Is Far Below the Native Context Window
+
+The **Native Context Window** column is what the model was trained for, not what your machine can hold. Ollama must load the full set of weights *plus* a KV cache that grows linearly with context, and any overshoot is a hard failure (`model requires ... but only ... are available`), not a slowdown. The recommended values above are sized for a **32 GB Apple Silicon Mac**, where Ollama can realistically claim ~24.5 GiB after macOS reserves its own memory.
+
+* **`qwen3.8:latest` (27.3B hybrid):** roughly **17.9 GiB** of weights in the default `Q4_K_M` build, including a 460.73M-parameter CLIP projector for vision and ~**64 KiB of KV cache per token**, because only 16 of its 64 layers use full attention. That leaves ~5.1 GiB for context — a ceiling of ~83,000 tokens. `65536` sits at ~23.4 GiB with ~1.1 GiB spare; the previous `128000` value projected to ~27.2 GiB and would **not** load on a 32 GB machine. Drop to `32768` if the host begins swapping.
+* **`qwen4-35b-a3b:ud-iq4_xs` (35B MoE hybrid):** a larger model, but a cheaper one per token. Only 10 of its 40 layers use full attention, so the KV cache is just ~**20 KiB per token** — about **3.2x cheaper** than `qwen3.8`. The ~18.3 GiB of IQ4_XS weights dominate instead, which still affords `65536` at ~21.1 GiB. See the [32 GB Apple Silicon breakdown](#recommended-max-context-tokens-for-a-32-gb-apple-silicon-mac) below.
+
+Both models are **hybrid** architectures, which is why they tolerate far more context than a dense model of similar size: `qwen3.8` devotes only 16 of 64 layers and `qwen4` only 10 of 40 layers to full attention, while the remainder use Gated DeltaNet linear attention whose state does not grow with context.
+
+> **Sources:** The `qwen3.8:latest` figures come from its published `config.json` (64 layers, 4 KV heads, `head_dim` 256, `full_attention_interval` 4, `max_position_embeddings` 262144) and the [Unsloth model documentation](https://unsloth.ai/docs/models/qwen3.8). The `qwen4` figures come from its own `config.json` and [Unsloth documentation](https://unsloth.ai/docs/models/qwen4).
+>
+> `ollama show qwen3.8:latest` confirms the parameter count (27.3B), native context (262,144), quantization (`Q4_K_M`), and `vision` / `tools` / `thinking` capabilities. It does **not** report layer count, KV head count, or `head_dim`, so the 64 KiB-per-token geometry above remains derived from `config.json` rather than measured on your machine.
+>
+> If you pulled a different build, run `ollama list` to check the actual on-disk size and lower `maxTokens` if it exceeds the budget implied above — a heavier quant leaves less room for the KV cache. `65536` was verified to fit with at least 1 GiB spare across every plausible weight footprint for this model, from ~15.2 GiB up to ~17.9 GiB.
+
+## 🤗 Importing Models from Hugging Face (Non-Ollama Models)
+
+Not every model you want to run is published on the Ollama registry. Large GGUF quants such as the **Qwen4 35B-A3B UD-IQ4_XS** build are often distributed only through Hugging Face. You can pull these directly with the Hugging Face CLI and register them locally with Ollama, which makes them indistinguishable from any other model the orchestrator can call.
+
+### Step 1: Install the Hugging Face CLI
+
+```bash
+pip install -U huggingface_hub
+```
+
+### Step 2: Move into the Ollama Home Directory
+
+```bash
+cd ~/.ollama
+```
+
+### Step 3: Download the GGUF Quant
+
+Fetch only the quant folder you need so you do not pull the full multi-gigabyte repository.
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-IQ4_XS/*.gguf" \
+  --local-dir ./qwen4-gguf
+```
+
+### Step 4: Register the Model with Ollama
+
+Move into the downloaded quant directory and create a local model name for it.
+
+```bash
+cd qwen4-gguf/UD-IQ4_XS
+```
+
+If the repository ships a `Modelfile`, create the model directly from the directory:
+
+```bash
+ollama create qwen4-35b-a3b:ud-iq4_xs -f ./Modelfile
+```
+
+If no `Modelfile` is present, write one that points at the downloaded GGUF shard(s) and then create the model:
+
+```Modelfile
+FROM ./Qwen4-35B-A3B-UD-IQ4_XS.gguf
+PARAMETER num_ctx 65536
+```
+
+```bash
+ollama create qwen4-35b-a3b:ud-iq4_xs -f ./Modelfile
+```
+
+### Step 5: Verify the Model Runs
+
+```bash
+ollama run qwen4-35b-a3b:ud-iq4_xs
+```
+
+### Step 6: Confirm It Is Exposed by the Local Ollama API
+
+```bash
+curl -s http://localhost:11434/api/tags | grep qwen4-35b-a3b
+```
+
+If the model does not appear here, the orchestrator will not be able to deploy it — re-run Step 4 and check for errors.
+
+### Step 7: Configure the Agentic Workspace Profile
+
+1. Click the **Agentic Workspace** item in the VS Code Status Bar to open the Settings panel.
+2. Change the **Local Models Path** to:
+   * `~/.ollama/models/manifests-v2/ollama.com/library`
+3. Enter `qwen4-35b-a3b:ud-iq4_xs` as the **Model Deployment Name**.
+4. Enter `65536` as **Max Context Tokens**.
+5. Click **Save & Sync to Orchestrator**.
+
+### Recommended `Max Context Tokens` for a 32 GB Apple Silicon Mac
+
+Qwen4-35B-A3B is a **hybrid** model: only 10 of its 40 layers use full GQA attention, while the other 30 are Gated-DeltaNet layers whose state stays fixed-size. That keeps the KV cache at roughly **20 KiB per token** (2 KV heads x 256 head dim x 10 full-attention layers x fp16), so context length is rarely the limiting factor — the **~18.3 GiB** of IQ4_XS weights is. On a 32 GB M1 Max that leaves about **4.7 GiB** for the KV cache once you reserve ~1.5 GiB for macOS and Metal command buffers.
+
+| `Max Context Tokens` | KV cache | Total footprint | Verdict on 32 GB |
+| -------------------- | -------- | --------------- | ---------------- |
+| `32768`              | 0.6 GiB  | ~20.5 GiB       | Comfortable      |
+| `65536`              | 1.3 GiB  | ~21.1 GiB       | **Recommended**  |
+| `131072`             | 2.5 GiB  | ~22.3 GiB       | Fits, but tight  |
+| `250000`             | 5.0 GiB  | ~24.8 GiB       | OOM              |
+| `1048576`            | 20.0 GiB | ~39.8 GiB       | OOM              |
+
+> **Warning:** Ignore the model's advertised 1M-token native context. Anything above `131072` exceeds the ~24.5 GiB Ollama can actually claim on this machine and fails with `model requires ... but only ... are available`. **65536** is the safest daily driver for an agentic workload; drop to `32768` if the host begins swapping.
 
 ## Minimum Hardware Requirements
 
