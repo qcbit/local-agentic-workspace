@@ -43,12 +43,14 @@ class UniversalLLMProvider:
         model: str,
         api_key: Optional[str] = None,
         chars_per_token: float = 3.5,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         _ensure_phoenix_tracing()
 
         self.endpoint_url = endpoint_url
         self.model = model
         self.chars_per_token: float = float(chars_per_token)
+        self.reasoning_effort = reasoning_effort
 
         base_url = endpoint_url.split("/chat/completions")[0].split("/responses")[0]
         proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
@@ -85,23 +87,31 @@ class UniversalLLMProvider:
                 except (KeyError, IndexError, AttributeError):
                     return str(getattr(response, "output", response))
             else:
+                kwargs: Dict[str, Any] = {
+                    "model": self.model,
+                    "messages": context,
+                }
                 if require_json:
-                    response = self.client.chat.completions.create(
-                        model=self.model,
-                        messages=context, # type: ignore
-                        response_format={"type": "json_object"}
-                    )
-                else:
-                    response = self.client.chat.completions.create(
-                        model=self.model,
-                        messages=context # type: ignore
-                    )
-                
+                    kwargs["response_format"] = {"type": "json_object"}
+                if self.reasoning_effort:
+                    kwargs["reasoning_effort"] = self.reasoning_effort
+
+                response = self.client.chat.completions.create(**kwargs)
                 self._log_token_usage(response, context)
-                
+
                 resp_any = cast(Any, response)
                 if hasattr(resp_any, "choices") and resp_any.choices:
-                    return resp_any.choices[0].message.content or ""
+                    choice = resp_any.choices[0]
+                    content = choice.message.content or ""
+                    if not content.strip():
+                        reasoning = getattr(choice.message, "reasoning", None) or ""
+                        logger.warning(
+                            "⚠️ Empty content from %s | finish_reason=%s | reasoning_chars=%d",
+                            self.model,
+                            getattr(choice, "finish_reason", None),
+                            len(reasoning),
+                        )
+                    return content
                 if hasattr(resp_any, "output") and isinstance(resp_any.output, list) and len(resp_any.output) > 0:
                     if hasattr(resp_any.output[0], "content") and isinstance(resp_any.output[0].content, list) and len(resp_any.output[0].content) > 0:
                         return resp_any.output[0].content[0].text

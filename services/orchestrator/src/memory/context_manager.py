@@ -92,14 +92,13 @@ class SlidingContextManager:
         vector_store: Optional[LocalVectorStore] = None,
         workspace_root: Optional[str] = None,
     ) -> None:
-        self.max_tokens = memory_config.get("max_tokens", 4000)
+        self.max_tokens = int(memory_config.get("max_tokens", max_tokens))
         self.llm_provider = llm_provider
 
         self.chars_per_token: float = float(getattr(llm_provider, "chars_per_token", 3.5))
         self.model_name: str = getattr(llm_provider, "model", model_name or "")
 
         self.state = state
-        self.max_tokens = max_tokens
         self.summary_budget = summary_budget
 
         # Feature gate: Only attach store if ORCH_PERSIST=1
@@ -403,10 +402,9 @@ class SlidingContextManager:
                 pref_results = self._semantic_graph.conn.execute(
                     "MATCH (u:User {id: 'default_user'})-[r:PREFERS]->(t:Tool) "
                     "WHERE r.valid_until IS NULL "
-                    "RETURN t.name ORDER BY r.weight DESC"
+                    "RETURN DISTINCT t.name, max(r.weight) AS w ORDER BY w DESC LIMIT 30"
                 )
-                
-                prefs = [row[0] for row in pref_results if row]  # type: ignore
+                prefs = list(dict.fromkeys(row[0] for row in pref_results if row))
                 if prefs:
                     semantic_rules += f"\\n\\n[USER PREFERENCES]\\nPreferred tooling conventions: {', '.join(prefs)}"
             except Exception as e:
@@ -492,6 +490,8 @@ class SlidingContextManager:
         current_tokens = 0
         retained_tool_count = 0
 
+        max_single_obs_tokens = max(512, int(available_tokens * 0.6))
+
         for msg in reversed(state.history):
             content = msg.content
             role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
@@ -505,8 +505,17 @@ class SlidingContextManager:
                         f"status={status} length={len(msg.content)}"
                     )
                 else:
+                    obs_body = msg.content
+                    if retained_tool_count == 1:
+                        max_chars = int(max_single_obs_tokens * self.chars_per_token)
+                        if len(obs_body) > max_chars:
+                            obs_body = (
+                                obs_body[:max_chars]
+                                + f"\n\n[Truncated {len(obs_body) - max_chars} chars to fit context window. "
+                                "Narrow your query or use a smaller limit.]"
+                            )
                     content = (
-                        f"Tool '{msg.name}' Observation:\\n{msg.content}\\n\\n"
+                        f"Tool '{msg.name}' Observation:\n{obs_body}\n\n"
                         "What is your next action?"
                     )
                 mapped_role = "user"

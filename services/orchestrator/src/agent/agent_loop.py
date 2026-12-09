@@ -440,10 +440,9 @@ class Agent:
                     self.state.iterations = 0
                     self.state.max_iterations = self.max_iterations
                     log(f"[bold cyan]\u25b6\ufe0f --- Continuing Agent Loop ---[/bold cyan]\nFollow-up: {user_goal}")
-
-                msg = Message(role=Role.USER, content=user_goal)
-                self.state.history.append(msg)
-                await self._save_message(msg)
+                    msg = Message(role=Role.USER, content=user_goal)
+                    self.state.history.append(msg)
+                    await self._save_message(msg)
 
                 if workflow_config:
                     orch_cfg = workflow_config.get("orchestrator_config", {})
@@ -570,10 +569,9 @@ class Agent:
 
                         # Calculate current pressure using your existing heuristic
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
-                        current_chars = sum(len(str(m.content)) for m in self.state.history)
+                        current_chars = sum(len(str(m.get("content", ""))) for m in context)
                         current_tokens = int(current_chars / cptr)
                         max_tokens = self.memory.max_tokens
-
                         context_pressure = (current_tokens / max_tokens) * 100
 
                         volatile_state += (
@@ -838,14 +836,15 @@ class Agent:
                         obs_str = str(observation)
                         
                         # --- PRE-LLM TRUNCATION SHIELD (Moved here) ---
-                        max_tokens = self.memory.max_tokens
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
-                        current_chars = sum(len(str(m.content)) for m in self.state.history)
-                        available_chars = int((max_tokens - 500) * cptr) - current_chars
-
-                        if len(obs_str) > available_chars and available_chars > 0:
-                            truncated_obs = obs_str[:max(0, available_chars - 300)]
-                            truncated_obs += "\n\n... [SYSTEM WARNING: Observation truncated due to context limits. Use the 'limit' and 'offset' parameters to page through results, or use extract_code_structure.]"
+                        max_obs_chars = int(self.memory.max_tokens * cptr * 0.4)
+                        if len(obs_str) > max_obs_chars:
+                            truncated_obs = obs_str[: max(0, max_obs_chars - 300)]
+                            truncated_obs += (
+                                "\n\n... [SYSTEM WARNING: Observation truncated due to context limits. "
+                                "Use the 'limit' and 'offset' parameters to page through results, "
+                                "or use extract_code_structure.]"
+                            )
                             observation = truncated_obs
                             iter_span.set_attribute("context.forced_truncation", True)
 
