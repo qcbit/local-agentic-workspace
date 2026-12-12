@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.21.0](https://github.com/qcbit/local-agentic-workspace/compare/v0.20.9...v0.21.0) (2026-12-12)
+
+
+### Features
+
+* **agent:** Implement reasoning level with slider ([3aa12eb](https://github.com/qcbit/local-agentic-workspace/commit/3aa12eb92b441cffe7220d7e8de4bc3fcb5414a3))
+* **Agent:** Implement thinking effort ([9fe07cf](https://github.com/qcbit/local-agentic-workspace/commit/9fe07cf87223b2ff0635c990d05ddbd25ad048f8))
+
+
+### Bug Fixes
+
+* **context:** Oversized Newest Observation Gets Silently Dropped ([99a4673](https://github.com/qcbit/local-agentic-workspace/commit/99a4673d932c9d4db4a05c37faa509e6360f9802))
+
 ## [0.20.9](https://github.com/qcbit/local-agentic-workspace/compare/v0.20.8...v0.20.9) (2026-11-23)
 
 
