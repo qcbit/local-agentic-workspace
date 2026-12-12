@@ -25,6 +25,20 @@
           "default": "llama3:8b",
           "description": "The local Ollama model to use for inference."
         },
+        "localAgenticWorkspace.llm.thinkingLevel": {
+          "type": "string",
+          "default": "",
+          "enum": [
+            "",
+            "off",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "description": "Reasoning effort for local Ollama models. Leave blank to use the model default. Available levels depend on the model (check with: ollama show <model>); this setting only applies to local Ollama endpoints.",
+          "scope": "window"
+        },
         "local-agentic-workspace.globalConfigPath": {
           "type": "string",
           "default": "",

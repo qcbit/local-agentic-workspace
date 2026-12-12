@@ -7,6 +7,12 @@ const vscode = (window as any).vscodeApi || ((window as any).vscodeApi = acquire
 const TOKEN_PRESETS = [4000, 6000, 8000, 16000, 24000, 32000, 64000, 128000];
 const DEFAULT_OLLAMA_PATH = '~/.ollama/models/manifests/registry.ollama.ai/library';
 
+// Thinking / reasoning levels. The exact set differs per model (qwen3.8
+// exposes false/low/medium/xhigh while qwen4 exposes off/low/high/xhigh),
+// so the superset is offered. Empty string means "use the model default",
+// which maps to omitting the parameter entirely.
+const THINKING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh'];
+
 type TabType = 'general' | 'search';
 
 export const SettingsPanel: React.FC = () => {
@@ -27,6 +33,7 @@ export const SettingsPanel: React.FC = () => {
     const [tokenLimit, setTokenLimit] = useState(6000);
     const [availableModels, setAvailableModels] = useState<string[]>([]);
     const [modelSpecs, setModelSpecs] = useState<Record<string, { recommendedMax: number }>>({});
+    const [thinkingLevel, setThinkingLevel] = useState('');
 
     // Token Heuristics
     const [charsPerToken, setCharsPerToken] = useState<number>(4.0);
@@ -73,6 +80,7 @@ export const SettingsPanel: React.FC = () => {
             setModelsPath(profile.llm?.models_path || DEFAULT_OLLAMA_PATH);
             setTokenLimit(profile.memory?.max_tokens || 6000);
             setCharsPerToken(profile.llm?.chars_per_token ?? 4.0);
+            setThinkingLevel(profile.llm?.thinking_level || '');
             setStrictMode(profile.sandbox?.strict_mode ?? true);
             setAllowedExternalPaths((profile.sandbox?.allowed_external_paths || []).join('\n'));
 
@@ -109,6 +117,7 @@ export const SettingsPanel: React.FC = () => {
             setModelsPath(DEFAULT_OLLAMA_PATH);
             setTokenLimit(6000);
             setCharsPerToken(4.0);
+            setThinkingLevel('');
             setStrictMode(true);
             setAllowedExternalPaths('');
             setLogLevel('INFO');
@@ -182,7 +191,8 @@ export const SettingsPanel: React.FC = () => {
                 endpoint_url: "http://127.0.0.1:11434/v1/chat/completions", 
                 model_name: "llama3:8b", 
                 api_key: "", 
-                chars_per_token: 4.0 
+                chars_per_token: 4.0,
+                thinking_level: ""
             },
             memory: { max_tokens: 6000 },
             sandbox: { strict_mode: true, allowed_external_paths: [] },
@@ -246,7 +256,11 @@ export const SettingsPanel: React.FC = () => {
                         api_key: apiKey,
                         model_name: modelName,
                         models_path: modelsPath.replace(/\\/g, '/'),
-                        chars_per_token: charsPerToken
+                        chars_per_token: charsPerToken,
+                        // Empty string is preserved deliberately: it is the
+                        // semantic "use the model default" state, and the
+                        // orchestrator maps it to an omitted parameter.
+                        thinking_level: thinkingLevel
                     },
                     memory: {
                         ...(rawProfileBaseline?.memory || {}),
@@ -442,6 +456,36 @@ export const SettingsPanel: React.FC = () => {
                                 <option key={preset} value={preset} />
                             ))}
                         </datalist>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                            <label>Thinking Level (Reasoning Effort)</label>
+                            <span 
+                                title="Reasoning effort for local Ollama models. Blank uses the model default. Available levels vary per model - run 'ollama show' to confirm. Ignored by Azure and other non-Ollama endpoints."
+                                style={{
+                                    cursor: 'help',
+                                    borderRadius: '50%',
+                                    background: 'var(--vscode-badge-background)',
+                                    color: 'var(--vscode-badge-foreground)',
+                                    width: '16px',
+                                    height: '16px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    fontSize: '11px',
+                                    fontWeight: 'bold'
+                                }}
+                            >
+                                ?
+                            </span>
+                        </div>
+                        <select value={thinkingLevel} onChange={(e) => setThinkingLevel(e.target.value)} style={inputStyle}>
+                            <option value="">Model default (unset)</option>
+                            {THINKING_LEVELS.map(level => (
+                                <option key={level} value={level}>{level}</option>
+                            ))}
+                        </select>
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -658,7 +702,7 @@ export const SettingsPanel: React.FC = () => {
                         <label>Tier 3: SearxNG Instance URL (Local Failsafe)</label>
                         <input 
                             type="text" 
-                            placeholder="http://localhost:8080"
+                            placeholder="http://localhost:8080" 
                             value={searxngUrl} 
                             onChange={(e) => setSearxngUrl(e.target.value)} 
                             style={inputStyle} 

@@ -92,14 +92,13 @@ class SlidingContextManager:
         vector_store: Optional[LocalVectorStore] = None,
         workspace_root: Optional[str] = None,
     ) -> None:
-        self.max_tokens = memory_config.get("max_tokens", 4000)
+        self.max_tokens = int(memory_config.get("max_tokens", max_tokens))
         self.llm_provider = llm_provider
 
         self.chars_per_token: float = float(getattr(llm_provider, "chars_per_token", 3.5))
         self.model_name: str = getattr(llm_provider, "model", model_name or "")
 
         self.state = state
-        self.max_tokens = max_tokens
         self.summary_budget = summary_budget
 
         # Feature gate: Only attach store if ORCH_PERSIST=1
@@ -129,6 +128,9 @@ class SlidingContextManager:
         self.compaction_disabled: bool = False
         self.compaction_disabled_reason: str = ""
         self._compaction_missing_warned: bool = False
+
+        self._cached_system_key: Optional[Tuple[str, str, str]] = None
+        self._cached_enriched_system_prompt: Optional[str] = None
 
         logger.info(
             f"🧠 Context Manager initialized for '{self.model_name}' "
@@ -396,55 +398,72 @@ class SlidingContextManager:
         4. While the task is in flight, inject the raw overflow as a non-
            blocking fallback so the flagship never stalls.
         """
-        # --- NEW: Semantic Memory Read Path ---
-        semantic_rules = ""
-        if self._semantic_graph:
-            try:
-                pref_results = self._semantic_graph.conn.execute(
-                    "MATCH (u:User {id: 'default_user'})-[r:PREFERS]->(t:Tool) "
-                    "WHERE r.valid_until IS NULL "
-                    "RETURN t.name ORDER BY r.weight DESC"
-                )
-                
-                prefs = [row[0] for row in pref_results if row]  # type: ignore
-                if prefs:
-                    semantic_rules += f"\\n\\n[USER PREFERENCES]\\nPreferred tooling conventions: {', '.join(prefs)}"
-            except Exception as e:
-                logger.warning(f"Failed to retrieve semantic graph facts: {e}")
+        # --- Semantic & Episodic Memory Read Path (cached per run/goal for KV prefix cache) ---
+        cache_key = (self.state.run_id, self.state.user_goal or "", system_prompt)
+        if self._cached_system_key != cache_key or self._cached_enriched_system_prompt is None:
+            semantic_rules = ""
+            if self._semantic_graph:
+                try:
+                    # Kuzu's execute() is annotated to return a union of
+                    # list/dict/QueryResult, which poisons the row projection
+                    # below (row would bind to a union of non-indexable types).
+                    # The driver actually yields tuple rows, so pin the local
+                    # to Any rather than casting at each use site.
+                    pref_results: Any = self._semantic_graph.conn.execute(
+                        "MATCH (u:User {id: 'default_user'})-[r:PREFERS]->(t:Tool) "
+                        "WHERE r.valid_until IS NULL "
+                        "RETURN DISTINCT t.name, max(r.weight) AS w "
+                        "ORDER BY w DESC, t.name ASC LIMIT 30"
+                    )
+                    prefs = list(dict.fromkeys(row[0] for row in pref_results if row))
+                    if prefs:
+                        semantic_rules += f"\n\n[USER PREFERENCES]\nPreferred tooling conventions: {', '.join(prefs)}"
+                except Exception as e:
+                    logger.warning(f"Failed to retrieve semantic graph facts: {e}")
 
-        episodic_rules = ""
-        if getattr(self, '_vector_store', None) and self.state.user_goal:
-            try:
-                if self._vector_store and self.state.user_goal is not None:
-                    episodes = cast(list, self._vector_store.search_episodes(self.state.user_goal, self.workspace_root or ".", limit=3))
+            episodic_rules = ""
+            if getattr(self, '_vector_store', None) and self.state.user_goal:
+                try:
+                    if self._vector_store and self.state.user_goal is not None:
+                        episodes = cast(
+                            list,
+                            self._vector_store.search_episodes(
+                                self.state.user_goal, self.workspace_root or ".", limit=3
+                            ),
+                        )
 
-                    if episodes:
-                        successes = [e for e in episodes if isinstance(e, dict) and e.get("outcome") == "success"]
-                        failures = [e for e in episodes if isinstance(e, dict) and e.get("outcome") == "failure"]
-                        
-                        if successes:
-                            episodic_rules += "\\n\\n[VERIFIED PATTERNS: Successful past trajectories for similar tasks]\\n"
-                            import typing
-                            for ep in successes:
-                                raw_traj = json.loads(str(ep.get("trajectory", "[]")))
-                                traj = typing.cast(List[Dict[str, Any]], raw_traj)
-                                # Flatten trajectory into a compact action chain (e.g., search_codebase -> file_system -> terminal_proxy)
-                                chain = " -> ".join([str(t.get("tool", "action")) for t in traj if isinstance(t, dict) and "tool" in t])
-                                episodic_rules += f"- Goal: {ep.get('task_summary', 'Unknown')}\\n  Successful Tool Chain: {chain}\\n"
-                                
-                        if failures:
-                            episodic_rules += "\\n\\n[KNOWN PITFALLS: Past failures to avoid]\\n"
-                            import typing
-                            for ep in failures:
-                                raw_traj = json.loads(str(ep.get("trajectory", "[]")))
-                                traj = typing.cast(List[Dict[str, Any]], raw_traj)
-                                chain = " -> ".join([str(t.get("tool", "action")) for t in traj if isinstance(t, dict) and "tool" in t])
-                                episodic_rules += f"- Goal: {ep.get('task_summary', 'Unknown')}\\n  Failed Tool Chain: {chain} (Do not repeat this exact sequence)\\n"
-            except Exception as e:
-                logger.warning(f"Failed to retrieve episodic vector context: {e}")
+                        if episodes:
+                            successes = [e for e in episodes if isinstance(e, dict) and e.get("outcome") == "success"]
+                            failures = [e for e in episodes if isinstance(e, dict) and e.get("outcome") == "failure"]
 
-        # Merge semantic facts and episodic trajectories into the final system prompt
-        enriched_system_prompt = system_prompt + semantic_rules + episodic_rules
+                            if successes:
+                                episodic_rules += "\n\n[VERIFIED PATTERNS: Successful past trajectories for similar tasks]\n"
+                                import typing
+                                for ep in successes:
+                                    raw_traj = json.loads(str(ep.get("trajectory", "[]")))
+                                    traj = typing.cast(List[Dict[str, Any]], raw_traj)
+                                    chain = " -> ".join(
+                                        [str(t.get("tool", "action")) for t in traj if isinstance(t, dict) and "tool" in t]
+                                    )
+                                    episodic_rules += f"- Goal: {ep.get('task_summary', 'Unknown')}\n  Successful Tool Chain: {chain}\n"
+
+                            if failures:
+                                episodic_rules += "\n\n[KNOWN PITFALLS: Past failures to avoid]\n"
+                                import typing
+                                for ep in failures:
+                                    raw_traj = json.loads(str(ep.get("trajectory", "[]")))
+                                    traj = typing.cast(List[Dict[str, Any]], raw_traj)
+                                    chain = " -> ".join(
+                                        [str(t.get("tool", "action")) for t in traj if isinstance(t, dict) and "tool" in t]
+                                    )
+                                    episodic_rules += f"- Goal: {ep.get('task_summary', 'Unknown')}\n  Failed Tool Chain: {chain} (Do not repeat this exact sequence)\n"
+                except Exception as e:
+                    logger.warning(f"Failed to retrieve episodic vector context: {e}")
+
+            self._cached_enriched_system_prompt = system_prompt + semantic_rules + episodic_rules
+            self._cached_system_key = cache_key
+
+        enriched_system_prompt = self._cached_enriched_system_prompt
 
         # 1. Differential Reintegration (id-based prune, immune to __eq__)
         if self._pending_task is not None and self._pending_task.done():
@@ -486,27 +505,48 @@ class SlidingContextManager:
 
         available_tokens = self.max_tokens - core_tokens - summary_tokens
 
-        # 4. Process history newest to oldest
+        # 4. Process history newest to oldest (batch-aligned trimming for KV prefix cache)
         retained_history: List[Dict[str, str]] = []
         overflow_messages: List[Any] = []
         current_tokens = 0
-        retained_tool_count = 0
+
+        # Compute a stable batch-aligned set of tool message IDs to trim.
+        # Between multiples of compaction_chunk_size, this set does not change,
+        # keeping the entire prior message prefix byte-identical for Ollama's KV cache.
+        tool_msg_ids = [
+            id(m)
+            for m in state.history
+            if (m.role.value if hasattr(m.role, "value") else str(m.role)) == "tool"
+        ]
+        eligible_to_trim = max(0, len(tool_msg_ids) - self.retain_recent_observations)
+        batch_size = max(1, self.compaction_chunk_size)
+        trim_count = (eligible_to_trim // batch_size) * batch_size
+        trimmed_tool_ids = set(tool_msg_ids[:trim_count])
+
+        max_single_obs_tokens = max(512, int(available_tokens * 0.6))
+        max_chars = int(max_single_obs_tokens * self.chars_per_token)
 
         for msg in reversed(state.history):
             content = msg.content
             role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
 
             if role_str == "tool":
-                retained_tool_count += 1
-                if retained_tool_count > self.retain_recent_observations:
+                if id(msg) in trimmed_tool_ids:
                     status = "error" if self._is_error(msg.content) else "ok"
                     content = (
                         f"[Stale Observation Trimmed: {msg.name}] "
                         f"status={status} length={len(msg.content)}"
                     )
                 else:
+                    obs_body = msg.content
+                    if len(obs_body) > max_chars:
+                        obs_body = (
+                            obs_body[:max_chars]
+                            + f"\n\n[Truncated {len(obs_body) - max_chars} chars to fit context window. "
+                            "Narrow your query or use a smaller limit.]"
+                        )
                     content = (
-                        f"Tool '{msg.name}' Observation:\\n{msg.content}\\n\\n"
+                        f"Tool '{msg.name}' Observation:\n{obs_body}\n\n"
                         "What is your next action?"
                     )
                 mapped_role = "user"

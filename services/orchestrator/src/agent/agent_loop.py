@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -258,7 +259,11 @@ class Agent:
             )
         return None
 
-    async def reason(self, context: List[Dict[str, str]]) -> Dict[str, Any]:
+    async def reason(
+        self,
+        context: List[Dict[str, str]],
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
         cptr: float = getattr(self.memory, "chars_per_token", 3.5)
         prompt_chars = sum(len(msg.get("content", "")) for msg in context)
         prompt_tokens = max(1, int(prompt_chars / cptr))
@@ -268,7 +273,22 @@ class Agent:
             llm_span.set_attribute("llm.token_count.prompt", int(prompt_tokens))
 
             try:
-                raw_response = await asyncio.to_thread(self.llm_provider.generate, context)
+                sig = inspect.signature(self.llm_provider.generate)
+                accepts_effort = "reasoning_effort" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if accepts_effort:
+                    raw_response = await asyncio.to_thread(
+                        self.llm_provider.generate,
+                        context,
+                        reasoning_effort=reasoning_effort,
+                    )
+                else:
+                    raw_response = await asyncio.to_thread(
+                        self.llm_provider.generate,
+                        context,
+                    )
             except Exception as exc:
                 llm_span.set_status(
                     trace.Status(trace.StatusCode.ERROR, f"LLM call failed: {exc}")
@@ -440,10 +460,9 @@ class Agent:
                     self.state.iterations = 0
                     self.state.max_iterations = self.max_iterations
                     log(f"[bold cyan]\u25b6\ufe0f --- Continuing Agent Loop ---[/bold cyan]\nFollow-up: {user_goal}")
-
-                msg = Message(role=Role.USER, content=user_goal)
-                self.state.history.append(msg)
-                await self._save_message(msg)
+                    msg = Message(role=Role.USER, content=user_goal)
+                    self.state.history.append(msg)
+                    await self._save_message(msg)
 
                 if workflow_config:
                     orch_cfg = workflow_config.get("orchestrator_config", {})
@@ -570,10 +589,9 @@ class Agent:
 
                         # Calculate current pressure using your existing heuristic
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
-                        current_chars = sum(len(str(m.content)) for m in self.state.history)
+                        current_chars = sum(len(str(m.get("content", ""))) for m in context)
                         current_tokens = int(current_chars / cptr)
                         max_tokens = self.memory.max_tokens
-
                         context_pressure = (current_tokens / max_tokens) * 100
 
                         volatile_state += (
@@ -602,9 +620,22 @@ class Agent:
                             )
                             self.memory.last_compaction_token_overhead = 0
 
+                        # Use the profile default on the initial planning turn and
+                        # reflection/error-recovery turns; drop to "low" for routine
+                        # tool-dispatch iterations.
+                        pinned_effort = getattr(self.llm_provider, "reasoning_effort", None)
+                        step_effort: Optional[str] = (
+                            None
+                            if (self.state.iterations == 0 or needs_reflection)
+                            else "low"
+                        )
+
                         # --- AI Governance: Token Budget Circuit Breaker ---
                         try:
-                            llm_response = await self.reason(context)
+                            llm_response = await self.reason(
+                                context,
+                                reasoning_effort=pinned_effort or step_effort,
+                            )
                         except TokenBudgetExceededError as tb_e:
                             budget_exhausted = True
                             clean_budget_msg = (
@@ -838,14 +869,15 @@ class Agent:
                         obs_str = str(observation)
                         
                         # --- PRE-LLM TRUNCATION SHIELD (Moved here) ---
-                        max_tokens = self.memory.max_tokens
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
-                        current_chars = sum(len(str(m.content)) for m in self.state.history)
-                        available_chars = int((max_tokens - 500) * cptr) - current_chars
-
-                        if len(obs_str) > available_chars and available_chars > 0:
-                            truncated_obs = obs_str[:max(0, available_chars - 300)]
-                            truncated_obs += "\n\n... [SYSTEM WARNING: Observation truncated due to context limits. Use the 'limit' and 'offset' parameters to page through results, or use extract_code_structure.]"
+                        max_obs_chars = int(self.memory.max_tokens * cptr * 0.4)
+                        if len(obs_str) > max_obs_chars:
+                            truncated_obs = obs_str[: max(0, max_obs_chars - 300)]
+                            truncated_obs += (
+                                "\n\n... [SYSTEM WARNING: Observation truncated due to context limits. "
+                                "Use the 'limit' and 'offset' parameters to page through results, "
+                                "or use extract_code_structure.]"
+                            )
                             observation = truncated_obs
                             iter_span.set_attribute("context.forced_truncation", True)
 

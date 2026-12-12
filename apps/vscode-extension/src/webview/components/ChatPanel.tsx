@@ -36,6 +36,7 @@ export const ChatPanel: React.FC = () => {
     const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false);
     const scrollContainerRef = useRef<HTMLDivElement>(null);
     const [isAutoScrollEnabled, setIsAutoScrollEnabled] = useState(true);
+    const [reasoningEffort, setReasoningEffort] = useState<string>('');
 
     useEffect(() => {
         vscode.setState({
@@ -241,6 +242,15 @@ export const ChatPanel: React.FC = () => {
         });
     };
 
+    const handleReasoningChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+        const val = e.target.value;
+        setReasoningEffort(val);
+        vscode.postMessage({
+            command: 'setReasoningEffort',
+            reasoning_effort: val
+        });
+    };
+
     return (
         <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', padding: '10px', boxSizing: 'border-box' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', paddingBottom: '10px' }}>
@@ -396,6 +406,26 @@ export const ChatPanel: React.FC = () => {
                 >
                     {isAutoApprove ? '⚡ Auto-Approve: ON' : '🛡️ Auto-Approve: OFF'}
                 </button>
+                <select
+                    title="Reasoning effort (live override for local Ollama)"
+                    value={reasoningEffort}
+                    onChange={handleReasoningChange}
+                    style={{
+                        padding: '2px 6px',
+                        fontSize: '11px',
+                        backgroundColor: 'var(--vscode-dropdown-background)',
+                        color: 'var(--vscode-dropdown-foreground)',
+                        border: '1px solid var(--vscode-dropdown-border)',
+                        borderRadius: '3px',
+                    }}
+                >
+                    <option value="">Think: Auto</option>
+                    <option value="none">Think: Off</option>
+                    <option value="low">Think: Low</option>
+                    <option value="medium">Think: Med</option>
+                    <option value="high">Think: High</option>
+                    <option value="xhigh">Think: Max</option>
+                </select>
             </div>
                 
             <div style={{ display: 'flex', gap: '8px', paddingTop: '10px', alignItems: 'flex-end' }}>

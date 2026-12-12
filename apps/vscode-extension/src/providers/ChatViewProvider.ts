@@ -119,6 +119,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                             .catch(err => console.error("Failed to inject message:", err));
                     }
                     break;
+                case 'setReasoningEffort':
+                    if (this._udsClient) {
+                        try {
+                            await this._udsClient.request('set_reasoning_effort', {
+                                reasoning_effort: data.reasoning_effort
+                            });
+                        } catch (err) {
+                            console.error("Failed to set reasoning effort:", err);
+                        }
+                    }
+                    break;
             }
         });
     }
