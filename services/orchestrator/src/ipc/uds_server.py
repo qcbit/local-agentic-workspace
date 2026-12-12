@@ -258,6 +258,7 @@ class JsonRpcUdsServer:
         self.sync_queue: asyncio.Queue[Tuple[str, str, str]] = asyncio.Queue()
         self.sync_task = None
         self.active_agent_task: Optional[asyncio.Task] = None
+        self._session_reasoning_effort: Optional[str] = None
 
     def register_notification_handler(self, method_name: str, callback_coroutine):
         """Registers an async callback for a specific incoming notification."""
@@ -437,14 +438,30 @@ class JsonRpcUdsServer:
         # Safely deep merge the incoming settings from the UI
         if profile_settings:
             self.config["profiles"][active_profile] = deep_update(
-                self.config["profiles"][active_profile], 
+                self.config["profiles"][active_profile],
                 profile_settings
             )
         save_config(self.config)
         self.persistent_agent = None
         setup_logging(self.config)
+
+        # Discover and cache thinking levels for local Ollama models
+        try:
+            from services.orchestrator.src.llm.model_specs import discover_and_cache
+
+            llm_cfg = self.config["profiles"][active_profile].get("llm", {})
+            model_name = llm_cfg.get("model_name") or llm_cfg.get("model")
+            endpoint = llm_cfg.get("endpoint_url") or llm_cfg.get("endpoint")
+            if model_name:
+                specs_path = Path(self.workspace_root) / "apps" / "vscode-extension" / "src" / "modelSpecs.json"
+                levels = discover_and_cache(model_name, endpoint, path=specs_path)
+                if levels:
+                    logger.info(f"🧠 Cached thinking levels for '{model_name}': {levels}")
+        except Exception as e:
+            logger.warning(f"Thinking-level discovery skipped on config save: {e}")
+
         logger.info(f"✅ Config successfully updated and saved for profile: '{active_profile}'")
-        
+
         # CRITICAL: Return the full config so the React frontend can update its state
         return {"status": "success", "config": self.config}
 
@@ -583,6 +600,21 @@ class JsonRpcUdsServer:
                 self.persistent_agent.auto_approve = new_state
                 logger.info(f"⚙️ Mid-task auto-approve set to: {new_state}")
                 return self._success_response(req_id, {"status": "success", "auto_approve": new_state})
+
+            elif method == "set_reasoning_effort":
+                raw = params.get("reasoning_effort") if isinstance(params, dict) else None
+                effort = str(raw).strip() if raw is not None else ""
+                normalized = effort or None  # "" -> None (use model default)
+
+                self._session_reasoning_effort = normalized
+                if self.persistent_agent and hasattr(self.persistent_agent, "llm_provider"):
+                    self.persistent_agent.llm_provider.reasoning_effort = normalized
+
+                logger.info(f"⚙️ Mid-task reasoning_effort set to: {normalized or 'default'}")
+                return self._success_response(
+                    req_id, {"status": "success", "reasoning_effort": normalized}
+                )
+
             elif method == "fetch_history":
                 session_id = params.get("session_id")
                 db_path = Path(self.workspace_root) / ".agentic_workspace" / "db" / "orchestrator.db"
@@ -806,11 +838,24 @@ class JsonRpcUdsServer:
                      self.config.get("model_name") or self.config.get("model"))
         api_key = (llm_config.get("apiKey") or llm_config.get("api_key") or 
                   self.config.get("apiKey") or self.config.get("api_key"))
+        # Explicitly widen: mypy infers this variable as `str` from the
+        # `self._session_reasoning_effort` branch below, which makes the
+        # blank-normalizing `or None` assignment later in this block invalid.
+        reasoning_effort: Optional[str]
+        if self._session_reasoning_effort is not None:
+            reasoning_effort = self._session_reasoning_effort
+        else:
+            reasoning_effort = (llm_config.get("reasoning_effort") or llm_config.get("thinking_level") or
+                                llm_config.get("thinkingLevel") or
+                                self.config.get("reasoning_effort") or self.config.get("thinking_level"))
+        if reasoning_effort is not None:
+            reasoning_effort = str(reasoning_effort).strip() or None
 
         if endpoint and endpoint.endswith("11434"):
             endpoint = f"{endpoint}/v1/chat/completions"
 
-        llm = UniversalLLMProvider(endpoint_url=endpoint, model=model_name, api_key=api_key)
+        llm = UniversalLLMProvider(endpoint_url=endpoint, model=model_name, api_key=api_key,
+                                   reasoning_effort=reasoning_effort)
         
         # workspace_root is defined globally at the top of uds_server.py
         self.persistent_agent = Agent(

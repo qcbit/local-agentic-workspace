@@ -404,7 +404,12 @@ class SlidingContextManager:
             semantic_rules = ""
             if self._semantic_graph:
                 try:
-                    pref_results = self._semantic_graph.conn.execute(
+                    # Kuzu's execute() is annotated to return a union of
+                    # list/dict/QueryResult, which poisons the row projection
+                    # below (row would bind to a union of non-indexable types).
+                    # The driver actually yields tuple rows, so pin the local
+                    # to Any rather than casting at each use site.
+                    pref_results: Any = self._semantic_graph.conn.execute(
                         "MATCH (u:User {id: 'default_user'})-[r:PREFERS]->(t:Tool) "
                         "WHERE r.valid_until IS NULL "
                         "RETURN DISTINCT t.name, max(r.weight) AS w "

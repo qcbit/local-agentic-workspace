@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -258,7 +259,11 @@ class Agent:
             )
         return None
 
-    async def reason(self, context: List[Dict[str, str]]) -> Dict[str, Any]:
+    async def reason(
+        self,
+        context: List[Dict[str, str]],
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
         cptr: float = getattr(self.memory, "chars_per_token", 3.5)
         prompt_chars = sum(len(msg.get("content", "")) for msg in context)
         prompt_tokens = max(1, int(prompt_chars / cptr))
@@ -268,7 +273,22 @@ class Agent:
             llm_span.set_attribute("llm.token_count.prompt", int(prompt_tokens))
 
             try:
-                raw_response = await asyncio.to_thread(self.llm_provider.generate, context)
+                sig = inspect.signature(self.llm_provider.generate)
+                accepts_effort = "reasoning_effort" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if accepts_effort:
+                    raw_response = await asyncio.to_thread(
+                        self.llm_provider.generate,
+                        context,
+                        reasoning_effort=reasoning_effort,
+                    )
+                else:
+                    raw_response = await asyncio.to_thread(
+                        self.llm_provider.generate,
+                        context,
+                    )
             except Exception as exc:
                 llm_span.set_status(
                     trace.Status(trace.StatusCode.ERROR, f"LLM call failed: {exc}")
@@ -600,9 +620,22 @@ class Agent:
                             )
                             self.memory.last_compaction_token_overhead = 0
 
+                        # Use the profile default on the initial planning turn and
+                        # reflection/error-recovery turns; drop to "low" for routine
+                        # tool-dispatch iterations.
+                        pinned_effort = getattr(self.llm_provider, "reasoning_effort", None)
+                        step_effort: Optional[str] = (
+                            None
+                            if (self.state.iterations == 0 or needs_reflection)
+                            else "low"
+                        )
+
                         # --- AI Governance: Token Budget Circuit Breaker ---
                         try:
-                            llm_response = await self.reason(context)
+                            llm_response = await self.reason(
+                                context,
+                                reasoning_effort=pinned_effort or step_effort,
+                            )
                         except TokenBudgetExceededError as tb_e:
                             budget_exhausted = True
                             clean_budget_msg = (

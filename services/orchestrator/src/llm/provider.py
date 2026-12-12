@@ -59,6 +59,7 @@ class UniversalLLMProvider:
         parsed = urlparse(endpoint_url)
         host = (parsed.hostname or "").lower()
         port = parsed.port
+        self._is_local_ollama: bool = host in ("127.0.0.1", "localhost", "0.0.0.0") or port == 11434
 
         if host in ("127.0.0.1", "localhost", "0.0.0.0") or port == 11434:
             self.client = OpenAI(base_url=base_url, api_key="ollama", http_client=http_client) # type: ignore[arg-type]
@@ -74,7 +75,12 @@ class UniversalLLMProvider:
             else:
                 self.client = OpenAI(base_url=base_url, api_key=api_key or "sk-dummy", http_client=http_client) # type: ignore
 
-    def generate(self, context: list, require_json: bool = True) -> Optional[str]:
+    def generate(
+        self,
+        context: list,
+        require_json: bool = True,
+        reasoning_effort: Optional[str] = None,
+    ) -> Optional[str]:
         try:
             parsed = urlparse(self.endpoint_url)
             host = (parsed.hostname or "").lower()
@@ -93,8 +99,18 @@ class UniversalLLMProvider:
                 }
                 if require_json:
                     kwargs["response_format"] = {"type": "json_object"}
-                if self.reasoning_effort:
-                    kwargs["reasoning_effort"] = self.reasoning_effort
+
+                if self._is_local_ollama:
+                    from services.orchestrator.src.llm.model_specs import resolve_level
+
+                    resolved = resolve_level(
+                        self.model,
+                        requested=self.reasoning_effort,
+                        step_override=reasoning_effort,
+                        endpoint_url=self.endpoint_url,
+                    )
+                    if resolved:
+                        kwargs["reasoning_effort"] = resolved
 
                 response = self.client.chat.completions.create(**kwargs)
                 self._log_token_usage(response, context)
