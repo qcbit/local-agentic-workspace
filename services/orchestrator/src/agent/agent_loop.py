@@ -512,6 +512,13 @@ class Agent:
                     workspace_root=self.workspace_root,
                 )
 
+                for instructions_file in ("AGENTS.md", "CLAUDE.md"):
+                    instructions_path = os.path.join(self.workspace_root, instructions_file)
+                    if os.path.isfile(instructions_path):
+                        with open(instructions_path, "r", encoding="utf-8") as f:
+                            system_prompt += f"\n\nPROJECT INSTRUCTIONS ({instructions_file}):\n{f.read().strip()}"
+                        break
+
                 if getattr(self.state, "workflow_context", None):
                     ctx = self.state.workflow_context
                     if ctx:
