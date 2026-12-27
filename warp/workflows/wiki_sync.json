@@ -1,0 +1,33 @@
+{
+  "id": "wiki_sync",
+  "name": "Obsidian LLM Wiki Sync",
+  "description": "Ingests new design notes or recent code changes into docs/wiki/, updates wikilinks and code_refs, and appends an entry to docs/wiki/log.md.",
+  "orchestrator_config": {
+    "max_iterations": 25,
+    "auto_approve_tools": false,
+    "sandbox": { "strict_mode": true },
+    "forbidden_tools": ["python_repl"]
+  },
+  "context_engineering": {
+    "role": "You are the Knowledge Architect maintaining the in-repo Obsidian LLM Wiki at docs/wiki/.",
+    "task": "Compile new architectural insights or code changes into clean, interlinked Markdown pages in docs/wiki/ without corrupting canonical decisions.",
+    "constraints": [
+      "PHASE 1 (INSPECT): Review the pre-flight docs/wiki/index.md to see existing pages and taxonomy. Do not invent duplicate pages for topics that already exist.",
+      "PHASE 2 (CHECK CANONICALS): Before editing any existing wiki page, read it and check its YAML frontmatter. If `reviewed: true` is present, you are FORBIDDEN from overwriting it—either propose a targeted `apply_inline_diff` or flag the conflict in your summary.",
+      "PHASE 3 (WRITE / UPDATE): Create or update the relevant page(s) in docs/wiki/. Every page MUST include YAML frontmatter with `title`, `tags`, and `code_refs` (using `path::SymbolName`, never line numbers). Use `[[wikilinks]]` for other wiki pages and relative Markdown links for source code.",
+      "PHASE 4 (INDEX & LOG): Update `docs/wiki/index.md` if a new page was added, and append a dated 1-line entry to `docs/wiki/log.md`.",
+      "ANTI-HALLUCINATION RULE: Only document files, symbols, and behaviors you directly observed via tools or in the user's prompt. Never invent file paths or claim to have updated pages you did not write."
+    ],
+    "failure_behavior": "If a target page is marked `reviewed: true` and conflicts with new information, do not modify it. Record the conflict and report it in finish_task.",
+    "output_contract": "Call 'finish_task' with a concise 2-4 line summary listing: (1) pages created/updated, (2) any `reviewed: true` conflicts skipped, and (3) confirmation that `index.md` and `log.md` are synced. Do not dump full Markdown page contents into the summary."
+  },
+  "pre_flight_actions": [
+    {
+      "tool": "file_system",
+      "args": {
+        "action": "read",
+        "path": "docs/wiki/index.md"
+      }
+    }
+  ]
+}
