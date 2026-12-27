@@ -40,8 +40,20 @@ def _make_state(history: list[Message], user_goal: str = "Implement a feature") 
     return state
 
 
-def _make_manager(retain_recent_observations: int = 2, max_tokens: int = 50000, state: Optional[AgentState] = None) -> SlidingContextManager:
-    """Helper to build a SlidingContextManager with a mock provider."""
+def _make_manager(
+    retain_recent_observations: int = 2,
+    max_tokens: int = 50000,
+    state: Optional[AgentState] = None,
+    compaction_chunk_size: int = 1,
+) -> SlidingContextManager:
+    """Helper to build a SlidingContextManager with a mock provider.
+
+    ``compaction_chunk_size`` defaults to 1 so the stub-semantics tests below
+    (status heuristic, length preservation, token savings) are not gated by the
+    KV-cache batch alignment that production gets from the default chunk size.
+    Batch-boundary behavior is covered separately in
+    test_batch_aligned_trimming_snaps_to_chunk_size.
+    """
     mock_provider = SimpleNamespace(
         chars_per_token=4.0,
         model="test-model",
@@ -49,6 +61,7 @@ def _make_manager(retain_recent_observations: int = 2, max_tokens: int = 50000, 
     memory_config = {
         "max_tokens": max_tokens,
         "retain_recent_observations": retain_recent_observations,
+        "compaction_chunk_size": compaction_chunk_size,
     }
 
     if state is None:
@@ -262,3 +275,41 @@ class TestStaleObservationTrim:
         tokens_no_trim = sum(manager_no_trim._estimate_tokens(m["content"]) for m in result_no_trim)
 
         assert tokens_trim < tokens_no_trim
+
+    def test_batch_aligned_trimming_snaps_to_chunk_size(self):
+        """Production batch alignment: the trim count snaps down to a multiple of the chunk size.
+
+        With compaction_chunk_size=7 and retain_recent_observations=2:
+          * 8 tool messages -> 6 eligible -> 6 // 7 = 0 -> nothing trimmed
+          * 9 tool messages -> 7 eligible -> 7 // 7 = 1 -> exactly 1 trimmed
+        The stub must therefore be all-or-nothing below one full batch, which is
+        what keeps a KV-cache prefix contiguous.
+        """
+        chunk = 7
+        tool_content = "B" * 2000
+
+        # Below one full batch: 6 eligible < 7, so trim_count floors to 0.
+        short_manager = _make_manager(
+            retain_recent_observations=2, compaction_chunk_size=chunk
+        )
+        short_state = _make_state(_build_history(num_tool_msgs=8, tool_content=tool_content))
+        short_result = short_manager.build_safe_context(short_state, "System prompt.")
+        short_stubs = sum(
+            1 for m in short_result if "[Stale Observation Trimmed:" in m["content"]
+        )
+        assert short_stubs == 0, (
+            f"Expected no stubs below one batch, got {short_stubs}"
+        )
+
+        # One full batch: 7 eligible -> (7 // 7) * 7 = 7 stubbed, i.e. one whole batch.
+        long_manager = _make_manager(
+            retain_recent_observations=2, compaction_chunk_size=chunk
+        )
+        long_state = _make_state(_build_history(num_tool_msgs=9, tool_content=tool_content))
+        long_result = long_manager.build_safe_context(long_state, "System prompt.")
+        long_stubs = sum(
+            1 for m in long_result if "[Stale Observation Trimmed:" in m["content"]
+        )
+        assert long_stubs == 7, (
+            f"Expected 7 stubs (one full batch of {chunk}), got {long_stubs}"
+        )

@@ -47,9 +47,30 @@ class UniversalLLMProvider:
     ) -> None:
         _ensure_phoenix_tracing()
 
+        # Audit item 2.8: validate config up front so unusable input fails loudly
+        # here instead of surfacing a confusing error deep inside the SDK on the
+        # first generate() call.
+        if not isinstance(endpoint_url, str) or not endpoint_url.strip():
+            raise ValueError("UniversalLLMProvider requires a non-empty `endpoint_url`.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("UniversalLLMProvider requires a non-empty `model`.")
+
         self.endpoint_url = endpoint_url
         self.model = model
-        self.chars_per_token: float = float(chars_per_token)
+        # Audit item 2.8: a bad chars_per_token is a config typo, not a crash.
+        try:
+            self.chars_per_token: float = float(chars_per_token)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Invalid chars_per_token=%r; falling back to 3.5.", chars_per_token
+            )
+            self.chars_per_token = 3.5
+        if self.chars_per_token <= 0:
+            logger.warning(
+                "chars_per_token=%r must be positive; falling back to 3.5.",
+                self.chars_per_token,
+            )
+            self.chars_per_token = 3.5
         self.reasoning_effort = reasoning_effort
 
         base_url = endpoint_url.split("/chat/completions")[0].split("/responses")[0]
@@ -65,11 +86,28 @@ class UniversalLLMProvider:
             self.client = OpenAI(base_url=base_url, api_key="ollama", http_client=http_client) # type: ignore[arg-type]
         else:
             if (host == "azure.com" or host.endswith(".azure.com")) and (not api_key or api_key.lower() in ["none", ""]):
-                from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+                # Audit item 2.1: Azure auth is the most opaque construction-time
+                # failure, so wrap the import and credential acquisition separately
+                # and fail with actionable context instead of a bare traceback.
+                try:
+                    from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+                except ImportError as e:
+                    raise RuntimeError(
+                        "Azure Entra ID auth requires the optional 'azure-identity' "
+                        f"dependency for endpoint {self.endpoint_url!r}. Install it with "
+                        "`pip install azure-identity`, or supply an explicit `api_key`."
+                    ) from e
 
-                token_provider = get_bearer_token_provider(
-                    DefaultAzureCredential(), "https://ai.azure.com/.default"
-                )
+                try:
+                    token_provider = get_bearer_token_provider(
+                        DefaultAzureCredential(), "https://ai.azure.com/.default"
+                    )
+                except Exception as e:
+                    raise RuntimeError(
+                        "Failed to acquire an Azure Entra ID bearer token for "
+                        f"endpoint {self.endpoint_url!r}. Check that you are signed in "
+                        "(`az login`) and that the credential chain is available."
+                    ) from e
                 logger.info("\ud83d\udd10 Azure Entra ID authentication enabled via OpenAI SDK.")
                 self.client = OpenAI(base_url=base_url, api_key=token_provider, http_client=http_client) # type: ignore
             else:
@@ -132,9 +170,20 @@ class UniversalLLMProvider:
                     if hasattr(resp_any.output[0], "content") and isinstance(resp_any.output[0].content, list) and len(resp_any.output[0].content) > 0:
                         return resp_any.output[0].content[0].text
                 return str(getattr(response, "output", response))
+        except TypeError as e:
+            # Audit item 2.5: a malformed `messages` shape (or a similar
+            # programming error) must surface as a bug. A bare re-raise preserves
+            # the original traceback and root-cause type instead of relabelling it
+            # as an unreachable provider, which was masking real defects.
+            logger.error(
+                "[Provider Bug] TypeError while building the SDK request: %s", e
+            )
+            raise
         except Exception as e:
             logger.error(f"\u274c [SDK Connection Error] Failed to generate: {e}")
-            raise RuntimeError(f"LLM Provider unreachable: {e}")
+            # `from e` preserves the root-cause traceback (httpx.ConnectTimeout,
+            # openai.AuthenticationError, ...) for the caller. Audit item 2.2.
+            raise RuntimeError(f"LLM Provider unreachable: {e}") from e
 
     def _log_token_usage(self, response: object, context: list) -> None:
         """Extract and log token counts from the API response for baseline tracking.
