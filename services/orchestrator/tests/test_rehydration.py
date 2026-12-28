@@ -271,13 +271,20 @@ async def test_model_authored_error_tool_does_not_abort():
     abort_summary = "Task aborted: The LLM provider is unreachable."
 
     agent = _make_agent([])
-    agent.reason = AsyncMock(
-        return_value={
-            "reasoning": "Connection Error is just the tool name, not a failure",
-            "tool": "error",
-            "tool_args": {},
-        }
-    )
+
+    calls = {"n": 0}
+
+    async def _once_then_done(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "reasoning": "Connection Error is just the tool name, not a failure",
+                "tool": "error",
+                "tool_args": {},
+            }
+        return {"reasoning": "done", "tool": "done", "tool_args": {}}
+
+    agent.reason = AsyncMock(side_effect=_once_then_done)
 
     state = await agent.run("Summarize the connection error")
 
