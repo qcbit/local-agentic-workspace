@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.21.1](https://github.com/qcbit/local-agentic-workspace/compare/v0.21.0...v0.21.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **Agent:** Retry ownership ([0156ff1](https://github.com/qcbit/local-agentic-workspace/commit/0156ff19eca56ce2ed1f6749753baf64abff90c2))
+* **Agents:** Add pre-approval plan review gate ([4317736](https://github.com/qcbit/local-agentic-workspace/commit/431773657c8bc99ec4c0c26319ebef51dc5afc37))
+* **Agents:** Add pre-approval plan review gate ([0156ff1](https://github.com/qcbit/local-agentic-workspace/commit/0156ff19eca56ce2ed1f6749753baf64abff90c2))
+* **CI:** regression test ([0156ff1](https://github.com/qcbit/local-agentic-workspace/commit/0156ff19eca56ce2ed1f6749753baf64abff90c2))
+* **Context:** Resolve incorrect fuel gauge ([0156ff1](https://github.com/qcbit/local-agentic-workspace/commit/0156ff19eca56ce2ed1f6749753baf64abff90c2))
+* **Error Handling:** Typed error hierarchy ([0156ff1](https://github.com/qcbit/local-agentic-workspace/commit/0156ff19eca56ce2ed1f6749753baf64abff90c2))
+* **Provider:** Error handling ([5b6f0ec](https://github.com/qcbit/local-agentic-workspace/commit/5b6f0ecf38a97013edca632bd9ab04176f9a3a5d))
+
 ## [0.21.0](https://github.com/qcbit/local-agentic-workspace/compare/v0.20.9...v0.21.0) (2026-12-12)
 
 
