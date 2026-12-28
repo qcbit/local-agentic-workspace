@@ -4,7 +4,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from services.orchestrator.src.agent.agent_loop import Agent
+from services.orchestrator.src.agent.agent_loop import (
+    Agent,
+    LLMTransportError,
+)
 from services.orchestrator.src.agent.state import AgentState, Message, Role
 from services.orchestrator.src.memory.context_manager import SlidingContextManager
 
@@ -84,7 +87,72 @@ def test_build_safe_context_with_pending_task_no_unbound_local():
 
     context = cm.build_safe_context(state, system_prompt="System prompt")
 
-    assert any("[Earlier context summarized asynchronously" in m["content"] for m in context)
+    assert any("pending async summary" in m["content"] for m in context)
+
+
+def _make_manager(state, max_tokens: int):
+    provider = SimpleNamespace(chars_per_token=3.5, model="qwen2.5:1.5b")
+    return SlidingContextManager(
+        memory_config={"max_tokens": max_tokens},
+        model_name="qwen2.5:1.5b",
+        llm_provider=provider,
+        state=state,
+        max_tokens=max_tokens,
+    )
+
+
+def test_fallback_cap_keeps_prompt_within_max_tokens():
+    """FIX-6 / AC-1: the non-blocking fallback must be token-capped, so the
+    rendered prompt never exceeds max_tokens while compaction is in flight."""
+    state = AgentState(user_goal="Overflow stress test")
+    state.run_id = "test-fallback-cap"
+    for i in range(12):
+        state.history.append(
+            Message(role=Role.USER, content=f"Observation {i} " + ("y" * 400))
+        )
+
+    cm = _make_manager(state, max_tokens=120)
+    inflight = MagicMock()
+    inflight.done.return_value = False
+    cm._pending_task = inflight
+
+    context = cm.build_safe_context(state, system_prompt="System prompt")
+
+    rendered_tokens = int(sum(len(str(m["content"])) for m in context) / 3.5)
+    assert rendered_tokens <= cm.max_tokens
+    # Withheld items must be surfaced, not silently dropped.
+    assert any("pending async summary" in m["content"] for m in context)
+
+
+def test_watermark_eviction_preserves_recent_history_and_overflow():
+    """FIX-1 + FIX-2 interaction: second-pass eviction to the low watermark must
+    never empty the window, and every evicted item must reach the overflow list
+    so the async summarizer still sees it (chronological, oldest-first)."""
+    state = AgentState(user_goal="Watermark interaction test")
+    state.run_id = "test-watermark"
+    for i in range(14):
+        state.history.append(
+            Message(role=Role.USER, content=f"Turn {i} " + ("z" * 120))
+        )
+
+    cm = _make_manager(state, max_tokens=200)
+    # Keep compaction "in flight" so step 5 never calls asyncio.create_task
+    # (this module's tests run without a running event loop). Eviction in
+    # step 4 still runs, which is what this test asserts.
+    inflight = MagicMock()
+    inflight.done.return_value = False
+    cm._pending_task = inflight
+    context = cm.build_safe_context(state, system_prompt="System prompt")
+
+    # Hard invariant: the window is never emptied by eviction.
+    assert context, "build_safe_context must always retain at least one message"
+    # Newest turn survives.
+    assert any("Turn 13" in m["content"] for m in context)
+    # Hard invariant: eviction watermarks must stay strictly ordered and sane.
+    assert cm.compaction_low_watermark < cm.compaction_high_watermark <= 1.0
+    # Eviction never inflates the rendered prompt past the budget either.
+    rendered_tokens = int(sum(len(str(m["content"])) for m in context) / 3.5)
+    assert rendered_tokens <= cm.max_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -184,14 +252,43 @@ async def test_run_connection_error_does_not_report_max_iterations():
     summary instead of falling through to the max_iterations message."""
     agent = _make_agent([])
     agent.reason = AsyncMock(
-        return_value={
-            "reasoning": "Connection Error: Ollama server refused connection",
-            "tool": "error",
-            "tool_args": {},
-        }
+        side_effect=LLMTransportError(
+            "Ollama server refused connection", ConnectionError("refused")
+        )
     )
 
     state = await agent.run(user_goal="Where is the terminal monitor?")
 
     assert state.is_complete is True
     assert state.summary == "Task aborted: The LLM provider is unreachable."
+
+@pytest.mark.asyncio
+async def test_model_authored_error_tool_does_not_abort():
+    """Regression for 2.3: a model-authored {"tool": "error"} payload whose
+    reasoning merely mentions "Connection Error" must NOT be relabelled as a
+    provider failure. The old stringly-typed breaker aborted on the substring;
+    the typed hierarchy only aborts on a real LLMTransportError."""
+    abort_summary = "Task aborted: The LLM provider is unreachable."
+
+    agent = _make_agent([])
+
+    calls = {"n": 0}
+
+    async def _once_then_done(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "reasoning": "Connection Error is just the tool name, not a failure",
+                "tool": "error",
+                "tool_args": {},
+            }
+        return {"reasoning": "done", "tool": "done", "tool_args": {}}
+
+    agent.reason = AsyncMock(side_effect=_once_then_done)
+
+    state = await agent.run("Summarize the connection error")
+
+    assert state.summary != abort_summary, (
+        "Loop false-aborted on the substring matcher; typed errors must "
+        "own the transport-abort decision."
+    )

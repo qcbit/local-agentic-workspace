@@ -46,3 +46,8 @@ packages = []
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# `services/orchestrator/tests/` has no conftest.py or __init__.py, so pytest's
+# default "prepend" import mode only puts that directory on sys.path. Modules
+# that import via the `src.` package prefix (e.g. test_sliding_context_advanced.py)
+# need the orchestrator service root resolvable as well.
+pythonpath = [".", "services/orchestrator"]

@@ -119,6 +119,34 @@ class SlidingContextManager:
             memory_config.get("retain_recent_observations", 2)
         )
 
+        # --- FIX-1: high/low watermark eviction (hysteresis) ---
+        # High watermark defaults to 0.85 (NOT 1.00) so compaction fires before
+        # the loop is pinned at the ceiling and before FIX-5's stuck-window
+        # counter can escalate. Invariant: low < high <= 1.0.
+        self.compaction_high_watermark: float = float(
+            memory_config.get("compaction_high_watermark", 0.85)
+        )
+        self.compaction_low_watermark: float = float(
+            memory_config.get("compaction_low_watermark", 0.70)
+        )
+        if not (0 < self.compaction_low_watermark < self.compaction_high_watermark <= 1.0):
+            logger.warning(
+                "[Config] Invalid watermarks (low=%s, high=%s); requiring "
+                "0 < low < high <= 1.0. Falling back to 0.70/0.85.",
+                self.compaction_low_watermark,
+                self.compaction_high_watermark,
+            )
+            self.compaction_high_watermark = 0.85
+            self.compaction_low_watermark = 0.70
+
+        # --- FIX-3b: volatile block reserve (AC-1 consistency) ---
+        # Subtracted from `available_tokens` in build_safe_context so the gauge's
+        # `len(volatile_state) + volatile_reserve` cannot push a full turn past
+        # 100%. Default 0 keeps current behaviour until FIX-3b ships.
+        self.volatile_reserve: int = max(
+            0, int(memory_config.get("volatile_reserve", 0))
+        )
+
         # Async State
         self._pending_task: Optional[asyncio.Task] = None
         self._pending_snapshot: Optional[CompactionSnapshot] = None
@@ -503,7 +531,27 @@ class SlidingContextManager:
             ]
             summary_tokens = self._estimate_tokens(summary_context[0]["content"])
 
-        available_tokens = self.max_tokens - core_tokens - summary_tokens
+        # --- FIX-3b: reserve room for the volatile block measured by the gauge ---
+        # The agent loop appends ledger + critique + contract AFTER measuring, so
+        # without this subtraction a full turn reads 101-104% and violates AC-1.
+        # FIX-1 watermarks and the FIX-2 fallback_budget both derive from this same
+        # value, so the reserve propagates through every packing target.
+        # Capped PROPORTIONALLY, not as a fixed constant: a hardcoded reserve
+        # (e.g. 500 tokens) would zero out `available_tokens` in small windows
+        # and break tight unit-test budgets.
+        reserve = min(self.volatile_reserve, int(self.max_tokens * 0.15))
+        available_tokens = self.max_tokens - core_tokens - summary_tokens - reserve
+        if available_tokens <= 0:
+            logger.warning(
+                "[Context] Non-positive packing target (max=%d, core=%d, summary=%d, "
+                "reserve=%d). Falling back to a %d-token window.",
+                self.max_tokens,
+                core_tokens,
+                summary_tokens,
+                reserve,
+                max(512, self.max_tokens // 2),
+            )
+            available_tokens = max(512, self.max_tokens // 2)
 
         # 4. Process history newest to oldest (batch-aligned trimming for KV prefix cache)
         retained_history: List[Dict[str, str]] = []
@@ -523,7 +571,7 @@ class SlidingContextManager:
         trim_count = (eligible_to_trim // batch_size) * batch_size
         trimmed_tool_ids = set(tool_msg_ids[:trim_count])
 
-        max_single_obs_tokens = max(512, int(available_tokens * 0.6))
+        max_single_obs_tokens = max(64, min(512, int(available_tokens * 0.6)))
         max_chars = int(max_single_obs_tokens * self.chars_per_token)
 
         for msg in reversed(state.history):
@@ -560,6 +608,59 @@ class SlidingContextManager:
             else:
                 retained_history.insert(0, {"role": mapped_role, "content": content})
                 current_tokens += msg_tokens
+
+        # --- FIX-1: second-pass eviction to the low watermark (RC-2) ---
+        # The fill above has zero hysteresis: it stops flush against
+        # `available_tokens`, so headroom never exceeds one message and the
+        # agent loop stays pinned near 99% firing the warning every turn.
+        # A non-empty `overflow_messages` is the proof the ceiling was hit.
+        target_tokens = int(available_tokens * self.compaction_high_watermark)
+        release_tokens = int(available_tokens * self.compaction_low_watermark)
+        if overflow_messages and current_tokens > release_tokens:
+            evicted = 0
+            while retained_history and current_tokens > release_tokens:
+                oldest = retained_history[0]
+                # Single-message floor: NEVER empty the window. The newest turn
+                # is always retained; if it alone exceeds the release target it is
+                # truncated with the existing breadcrumb style instead of dropped.
+                if len(retained_history) == 1:
+                    keep_chars = max(256, int(release_tokens * self.chars_per_token))
+                    if self._estimate_tokens(oldest["content"]) <= keep_chars:
+                        break
+                    dropped_chars = len(oldest["content"]) - keep_chars
+                    oldest["content"] = (
+                        oldest["content"][:keep_chars]
+                        + f"\n\n[Stale Observation Trimmed: {dropped_chars} chars released "
+                        "to restore context headroom. Narrow your query.]"
+                    )
+                    current_tokens = self._estimate_tokens(oldest["content"])
+                    break
+                current_tokens -= self._estimate_tokens(oldest["content"])
+                # overflow_messages is chronological (oldest-first) because the
+                # newest->oldest walk uses insert(0, ...). Appending to the END
+                # preserves that order — never reverse or prepend, or the async
+                # summarizer reads history backwards. Nothing is discarded: these
+                # items still reach `_classify_for_pruning` and the FIX-2 fallback.
+                overflow_messages.append(
+                    Message(
+                        role=Role(oldest["role"]),
+                        content=oldest["content"],
+                        name=None,
+                    )
+                )
+                retained_history.pop(0)
+                evicted += 1
+            if evicted:
+                logger.info(
+                    "[Compaction-Watermark] Released %d message(s) to reach the low "
+                    "watermark: %d retained tokens <= %d (target %d, high=%.2f, low=%.2f).",
+                    evicted,
+                    current_tokens,
+                    release_tokens,
+                    target_tokens,
+                    self.compaction_high_watermark,
+                    self.compaction_low_watermark,
+                )
 
         surviving_overflow = overflow_messages
 
@@ -631,21 +732,37 @@ class SlidingContextManager:
                 )
 
         # 6. Non-Blocking Fallback or Normal Return
+        #    FIX-2: the fallback is TOKEN-CAPPED. Previously every surviving
+        #    overflow message was injected verbatim while an async summary was
+        #    in flight, ballooning the prompt far past self.max_tokens (observed
+        #    a 204% gauge reading). Budget headroom is computed from
+        #    available_tokens, which ALREADY excludes core_tokens and
+        #    summary_tokens, so those are not subtracted again.
         if self._pending_task is not None and overflow_messages:
+            _breadcrumb_tokens = 24
+            fallback_budget = max(0, available_tokens - current_tokens - _breadcrumb_tokens)
             raw_fallback: List[Dict[str, str]] = []
-            for m in surviving_overflow: 
+            withheld = 0
+            used_budget = 0
+            for m in surviving_overflow:
                 role_str = m.role.value if hasattr(m.role, "value") else str(m.role)
                 content = m.content
                 if role_str == "tool":
                     content = f"Tool '{m.name}' Observation:\n{m.content}\n\nWhat is your next action?"
                     role_str = "user"
+                msg_tokens = self._estimate_tokens(content)
+                if used_budget + msg_tokens > fallback_budget:
+                    # Stop at the first message that does not fit; order is
+                    # chronological (oldest-first), so the remainder is the
+                    # newest overflow. Withhold it behind a breadcrumb below.
+                    withheld = len(surviving_overflow) - len(raw_fallback)
+                    break
                 raw_fallback.append({"role": role_str, "content": content})
+                used_budget += msg_tokens
 
-            if raw_fallback:
-                raw_fallback[0]["content"] = (
-                    "[Earlier context summarized asynchronously — summary pending]\n"
-                    + raw_fallback[0]["content"]
-                )
+            if withheld > 0:
+                breadcrumb_text = f"[+{withheld} older observations pending async summary]"
+                raw_fallback.append({"role": "user", "content": breadcrumb_text})
 
             return core_context + summary_context + raw_fallback + retained_history
         return core_context + summary_context + retained_history

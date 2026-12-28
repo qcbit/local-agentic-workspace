@@ -19,6 +19,41 @@ from services.orchestrator.src.tools.registry import ToolRegistry
 tracer = trace.get_tracer(__name__)
 
 
+class LLMError(RuntimeError):
+    """Base class for every failure raised at the LLM boundary.
+
+    Exists so a caller can catch "any LLM failure" without accidentally
+    swallowing unrelated RuntimeError subclasses. Kept thin on purpose.
+    """
+
+
+class LLMTransportError(LLMError):
+    """Raised when the provider call itself fails (connection, socket reset,
+    timeout, provider-side error). Transport only — no retry happens here.
+    """
+
+    def __init__(self, detail: str, original: Exception) -> None:
+        self.detail = detail
+        self.original = original
+        super().__init__(f"LLM transport failure: {detail}")
+
+
+class LLMParseError(LLMError):
+    """Raised when the LLM responds but the payload cannot be parsed.
+
+    Deliberately carries NO attempt counter: retry ownership lives in
+    Agent.run() (audit item 2.4), which tracks consecutive_parse_errors.
+    `raw` is preserved so the corrective feedback can quote what came back.
+    """
+
+    def __init__(self, raw: str, detail: str = "") -> None:
+        self.raw = raw
+        self.detail = detail
+        super().__init__(
+            f"LLM response could not be parsed: {detail or 'invalid payload'}"
+        )
+
+
 class TokenBudgetExceededError(RuntimeError):
     """Raised when the cumulative token counter trips the governance circuit breaker
     so that the agent loop can be cleanly aborted and reported."""
@@ -54,7 +89,9 @@ class Agent:
 
         llm_config = config.get("llm", {})
         memory_config = config.get("memory", {})
-        max_tokens = memory_config.get("max_tokens", 6000)
+        # FIX-4 (RC-4): shared default — matches SlidingContextManager so
+        # `dynamic_char_limit` is no longer sized for a phantom 6000-token window.
+        max_tokens = memory_config.get("max_tokens", 32768)
         dynamic_char_limit = int(max_tokens * 3.5 * 0.8)
 
         self.dispatcher = ToolDispatcher(
@@ -113,13 +150,21 @@ class Agent:
         semantic_graph = uds_server.semantic_graph if uds_server else None
         vector_store = uds_server.vector_store if uds_server else None
 
+        self.soft_budget = memory_config.get("max_tokens", 32768)
+        self.hard_limit = llm_config.get("context_length", 0)
+        if self.hard_limit > 0 and self.soft_budget > self.hard_limit:
+            logger.warning(
+                f"[Configuration Warning] soft_budget ({self.soft_budget}) > hard_limit ({self.hard_limit}). "
+                f"This guarantees provider-side truncation before compaction can help."
+            )
+
         self.memory = SlidingContextManager(
             memory_config=memory_config,
             model_name=compaction_model_name,
             llm_provider=compaction_provider,
             llm_config=llm_config,
             state=self.state,
-            max_tokens=memory_config.get("max_tokens", 6000),
+            max_tokens=self.soft_budget,
             summary_budget=4096,
             message_store=message_store,
             semantic_graph=semantic_graph,
@@ -296,7 +341,9 @@ class Agent:
                 llm_span.record_exception(exc)
                 llm_span.set_attribute("llm.token_count.completion", 0)
                 llm_span.set_attribute("llm.token_count.total", int(prompt_tokens))
-                raise
+                if isinstance(exc, (LLMError, TokenBudgetExceededError)):
+                    raise
+                raise LLMTransportError(str(exc), exc) from exc
 
             completion_tokens = max(1, int(len(raw_response or "") / cptr))
             self._record_token_usage(
@@ -329,11 +376,10 @@ class Agent:
             except json.JSONDecodeError:
                 continue
 
-        return {
-            "reasoning": "Failed to parse JSON. Remember to output ONLY a single valid JSON object.",
-            "tool": "error",
-            "tool_args": {"raw": raw_response},
-        }
+        raise LLMParseError(
+            raw=raw_response,
+            detail="Failed to parse JSON. Remember to output ONLY a single valid JSON object.",
+        )
 
     async def run(
         self,
@@ -542,6 +588,8 @@ class Agent:
                 file_read_counts = self._file_read_counts
                 visited_breadcrumbs = self._visited_breadcrumbs
                 consecutive_parse_errors = 0
+                stuck_window_count = 0
+                last_retained_tokens = 0
                 while (
                     not self.state.is_complete
                     and not self.state.is_canceled
@@ -594,20 +642,51 @@ class Agent:
                                 "Did your last action succeed? State a NEW hypothesis before calling the next tool."
                             )
 
-                        # Calculate current pressure using your existing heuristic
+                        # --- FIX-3b: measure the VOLATILE block too (RC-5) ---
+                        # The old gauge summed only `context` and ran BEFORE
+                        # `volatile_state` was appended, so the pinned ledger,
+                        # the critique nudge, and the status line itself were
+                        # invisible to it — the loop read ~78% while the wire
+                        # carried more. Measure everything that is actually sent.
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
-                        current_chars = sum(len(str(m.get("content", ""))) for m in context)
+                        _status_allowance_chars = 140  # the gauge line this block appends
+                        current_chars = sum(
+                            len(str(m.get("content", ""))) for m in context
+                        ) + len(volatile_state) + _status_allowance_chars
                         current_tokens = int(current_chars / cptr)
                         max_tokens = self.memory.max_tokens
                         context_pressure = (current_tokens / max_tokens) * 100
 
-                        volatile_state += (
-                            f"\n[Context Window Status]\n"
-                            f"Tokens Used: {current_tokens} / {max_tokens} ({context_pressure:.1f}%)\n"
-                        )
+                        if hasattr(self, "hard_limit") and self.hard_limit > 0:
+                            hard_pct = (current_tokens / self.hard_limit) * 100
+                            volatile_state += (
+                                f"\n[Context Window Status]\n"
+                                f"Tokens Used: {current_tokens} / {max_tokens} soft ({context_pressure:.1f}% of budget, {hard_pct:.1f}% of n_ctx {self.hard_limit})\n"
+                            )
+                        else:
+                            volatile_state += (
+                                f"\n[Context Window Status]\n"
+                                f"Tokens Used: {current_tokens} / {max_tokens} ({context_pressure:.1f}% of budget)\n"
+                            )
+
+                        # --- FIX-5: Stuck-window escalation gate ---
+                        pending = getattr(self.memory, "_pending_task", None)
+                        is_compaction_in_flight = pending is not None and not pending.done()
+                        if is_compaction_in_flight:
+                            volatile_state += "(compaction in flight — window will shrink on next turn)\n"
+
+                        if context_pressure <= 85.0 or current_tokens < last_retained_tokens:
+                            stuck_window_count = 0
+                        elif not is_compaction_in_flight:
+                            stuck_window_count += 1
+
+                        last_retained_tokens = current_tokens
 
                         if context_pressure > 85.0:
-                            volatile_state += "WARNING: Context window is nearly full. You MUST use precise tools (e.g., extract_code_structure, apply_inline_diff) and avoid large codebase searches or full file reads."
+                            if stuck_window_count >= 3:
+                                volatile_state += "CRITICAL WARNING: Context window is persistently stuck. You MUST immediately call `finish_task` with a partial summary of your progress. Do NOT continue reading or searching."
+                            else:
+                                volatile_state += "WARNING: Context window is nearly full. You MUST use precise tools (e.g., extract_code_structure, apply_inline_diff) and avoid large codebase searches or full file reads."
 
                         # 🎯 INVERT PROMPT STRUCTURE: Place the JSON contract at the absolute end
                         volatile_state += (
@@ -643,6 +722,36 @@ class Agent:
                                 context,
                                 reasoning_effort=pinned_effort or step_effort,
                             )
+                            # Explicit reset: a returned response means valid JSON.
+                            consecutive_parse_errors = 0
+                        except LLMParseError:
+                            consecutive_parse_errors += 1
+                            if consecutive_parse_errors >= 2:
+                                log("🛑 [Circuit Breaker] LLM produced invalid JSON twice in a row. Aborting loop.")
+                                self.state.is_complete = True
+                                self.state.summary = (
+                                    "Task aborted: The local engine failed to produce valid JSON "
+                                    "after 2 consecutive attempts."
+                                )
+                                break
+                            # Feed a clean correction back to the model and retry
+                            msg = Message(
+                                role=Role.TOOL,
+                                content="Error: Your last response was not valid JSON. Output ONLY a single valid JSON object with keys 'reasoning', 'tool', and 'tool_args'.",
+                                name="json_parser",
+                                is_noise=True,
+                            )
+                            self.state.history.append(msg)
+                            await self._save_message(msg)
+                            self.state.iterations += 1
+                            continue
+                        except LLMTransportError:
+                            log("🛑 [Circuit Breaker] LLM provider is unreachable. Aborting loop.")
+                            self.state.is_complete = True
+                            self.state.summary = (
+                                "Task aborted: The LLM provider is unreachable."
+                            )
+                            break
                         except TokenBudgetExceededError as tb_e:
                             budget_exhausted = True
                             clean_budget_msg = (
@@ -683,38 +792,6 @@ class Agent:
                         await self._save_message(msg)
 
                         tool_name = llm_response.get("tool", "unknown")
-                        if tool_name == "error":
-                            reasoning_text = str(llm_response.get("reasoning", ""))
-                            if "Connection Error" in reasoning_text:
-                                log("🛑 [Circuit Breaker] LLM provider is unreachable. Aborting loop.")
-                                self.state.is_complete = True
-                                self.state.summary = (
-                                    "Task aborted: The LLM provider is unreachable."
-                                )
-                                break
-                            elif "Failed to parse JSON" in reasoning_text:
-                                consecutive_parse_errors += 1
-                                if consecutive_parse_errors >= 2:
-                                    log("🛑 [Circuit Breaker] LLM produced invalid JSON twice in a row. Aborting loop.")
-                                    self.state.is_complete = True
-                                    self.state.summary = (
-                                        "Task aborted: The local engine failed to produce valid JSON "
-                                        "after 2 consecutive attempts."
-                                    )
-                                    break
-                                # Feed a clean correction back to the model and retry
-                                msg = Message(
-                                    role=Role.TOOL,
-                                    content="Error: Your last response was not valid JSON. Output ONLY a single valid JSON object with keys 'reasoning', 'tool', and 'tool_args'.",
-                                    name="json_parser",
-                                    is_noise=True,
-                                )
-                                self.state.history.append(msg)
-                                await self._save_message(msg)
-                                self.state.iterations += 1
-                                continue
-                        else:
-                            consecutive_parse_errors = 0
 
                         tool_args = llm_response.get("tool_args", {})
 
