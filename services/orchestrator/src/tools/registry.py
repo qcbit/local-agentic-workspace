@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 import re
+from pathlib import Path
 from typing import Any, Dict, Optional, cast
 
 from services.orchestrator.src.agent.ast_parser import CodebaseASTParser
@@ -63,7 +65,11 @@ class ToolRegistry:
             },
             "file_system": {
                 "name": "file_system",
-                "description": "Reads a file/directory or writes a full file to disk. For partial edits to existing files, prefer apply_inline_diff.",
+                "description": (
+                    "Reads a file/directory or writes a full file to disk. "
+                    "For large files, pass start_line and end_line (1-indexed) to read a specific slice. "
+                    "For partial edits to existing files, prefer apply_inline_diff."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -73,12 +79,38 @@ class ToolRegistry:
                             "description": "Either 'read' (for a file or directory listing) or 'write'.",
                         },
                         "path": {"type": "string", "description": "The target file or directory path."},
+                        "start_line": {
+                            "type": "integer",
+                            "description": "Optional 1-indexed start line when action is 'read'.",
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "Optional 1-indexed end line (inclusive, max 250 lines) when action is 'read'.",
+                        },
                         "content": {
                             "type": "string",
                             "description": "The full string content to write (required when action is 'write').",
                         },
                     },
                     "required": ["action", "path"],
+                },
+            },
+            "find_in_file": {
+                "name": "find_in_file",
+                "description": (
+                    "Searches a single workspace file for a literal string or regex pattern and returns "
+                    "1-indexed matching line numbers with surrounding context. Use this to locate exact "
+                    "line numbers before reading a slice with file_system(start_line, end_line)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Target file path."},
+                        "pattern": {"type": "string", "description": "Substring or regex pattern to search for."},
+                        "context_lines": {"type": "integer", "description": "Lines of context before/after each match (default 2)."},
+                        "max_matches": {"type": "integer", "description": "Maximum matches to return (default 20)."},
+                    },
+                    "required": ["file_path", "pattern"],
                 },
             },
             "finish_task": {
@@ -153,17 +185,16 @@ class ToolRegistry:
                             "type": "string",
                             "description": "Optional subdirectory filter (e.g. 'apps/vscode-extension').",
                         },
-                        "limit": {"type": "integer", "description": "Max results to return (default 5)."},
-                    },
-                    "required": ["query"],
-                    "limit": {
-                            "type": "integer", 
-                            "description": "Max results to return. Default is 5, but lower this to 1 or 2 if context window is nearly full."
+                        "limit": {
+                            "type": "integer",
+                            "description": "Max results to return (default 5; lower to 1-2 if context is nearly full).",
                         },
                         "offset": {
                             "type": "integer",
-                            "description": "Number of results to skip for pagination (default 0). Use this to fetch the next set of results if a previous search was truncated."
+                            "description": "Number of results to skip for pagination (default 0).",
                         },
+                    },
+                    "required": ["query"],
                 },
             },
             "get_active_file_content": {
@@ -222,6 +253,56 @@ class ToolRegistry:
             lines.append(f"- {name}: {desc}\n  tool_args schema: {args_schema}")
         return "\n".join(lines)
 
+    def _find_in_file(self, args: Dict[str, Any]) -> str:
+        raw_path = str(args.get("file_path", "")).strip()
+        pattern = str(args.get("pattern", ""))
+        context_lines = max(0, min(5, int(args.get("context_lines", 2))))
+        max_matches = max(1, min(30, int(args.get("max_matches", 20))))
+
+        if not raw_path or not pattern:
+            return "Error: 'file_path' and 'pattern' are required for find_in_file."
+
+        workspace_root = getattr(self.uds_server, "workspace_root", None) or os.getcwd()
+        expanded = os.path.expanduser(raw_path)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(workspace_root, expanded)
+        abs_target = os.path.abspath(expanded)
+        abs_workspace = os.path.abspath(workspace_root)
+
+        if os.path.commonpath([abs_target, abs_workspace]) != abs_workspace:
+            return f"error: command blocked by sandbox. Path '{raw_path}' is outside authorized workspace root."
+
+        forbidden_files = {".env", ".agentic_config.json", "secrets.json"}
+        if any(part in forbidden_files for part in Path(abs_target).parts):
+            return "❌ Security Sandbox Violation: Access to configuration and environment files is strictly prohibited."
+
+        if not os.path.isfile(abs_target):
+            return f"Error: File '{raw_path}' does not exist."
+
+        try:
+            regex = re.compile(pattern)
+        except re.error:
+            regex = re.compile(re.escape(pattern))
+
+        with open(abs_target, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+
+        matches = []
+        for idx, line in enumerate(lines, start=1):
+            if regex.search(line):
+                start = max(1, idx - context_lines)
+                end = min(len(lines), idx + context_lines)
+                block = "".join(f"{n:4d}: {lines[n - 1]}" for n in range(start, end + 1))
+                matches.append(f"--- Match at line {idx} ---\n{block.rstrip()}")
+                if len(matches) >= max_matches:
+                    break
+
+        if not matches:
+            return f"No matches for '{pattern}' in '{raw_path}' ({len(lines)} total lines)."
+
+        header = f"Found {len(matches)} match(es) for '{pattern}' in '{raw_path}' ({len(lines)} total lines):\n"
+        return header + "\n".join(matches)
+
     @staticmethod
     def canonicalize_tool_args(tool_name: str, tool_args: Dict[str, Any]) -> Dict[str, Any]:
         """Normalizes common LLM parameter aliases into the canonical schema keys."""
@@ -235,7 +316,7 @@ class ToolRegistry:
                     if alias in args:
                         args["path"] = args.pop(alias)
                         break
-        elif tool_name in ("apply_inline_diff", "extract_code_structure", "get_symbol_references"):
+        elif tool_name in ("apply_inline_diff", "extract_code_structure", "get_symbol_references", "find_in_file"):
             if "file_path" not in args:
                 for alias in ("path", "filepath", "file", "uri", "file_uri", "target_path"):
                     if alias in args:
@@ -453,6 +534,8 @@ class ToolRegistry:
                 return ast_parser.get_node_at_line(
                     str(arguments.get("file_path", "")), int(arguments.get("line_number", 0))
                 )
+            elif tool_name == "find_in_file":
+                return self._find_in_file(arguments)
             else:
                 return f"Tool {tool_name} not found."
 

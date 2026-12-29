@@ -228,10 +228,13 @@ class SlidingContextManager:
         
         try:
             # 1. Rehydrate message history
+            # MessageStore.latest() already returns rows in CHRONOLOGICAL order
+            # (it reverses after its `ORDER BY seq DESC` LIMIT window), so do not
+            # reverse again here.
             rows = await self._store.latest(run_id, limit=max_rows)
             if rows:
                 rehydrated_history: List[Message] = []
-                for r in rows:
+                for idx, r in enumerate(rows):
                     deserialized = deserialize_message(r.content)
                     if isinstance(deserialized, dict):
                         content = str(deserialized.get("content", ""))
@@ -239,8 +242,19 @@ class SlidingContextManager:
                     else:
                         content = str(deserialized)
                         name = None
+                    role = Role(r.role)
+
+                    # Turn-0 user_goal is stored at seq=0 for UI history,
+                    # but pinned in core_context by build_safe_context().
+                    # Keyed on the authoritative seq value, not positional idx:
+                    # a session with a single row is also a valid turn-0 case.
+                    if getattr(r, "seq", None) == 0 and role == Role.USER:
+                        if not self.state.user_goal:
+                            self.state.user_goal = content
+                        continue
+
                     rehydrated_history.append(
-                        Message(role=Role(r.role), content=content, name=name)
+                        Message(role=role, content=content, name=name)
                     )
                 self.state.history = rehydrated_history
 
