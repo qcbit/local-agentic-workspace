@@ -34,11 +34,13 @@ class ToolDispatcher:
         self.permission_callback = permission_callback
         self.sandbox_config = sandbox_config or {}
         self.max_file_read_chars = max_file_read_chars
-        self.shell_deny_list = [
-            "rm", "sudo", "mkfs", "fdisk", "dd", "chown", "chmod",
-            "shutdown", "reboot", "ufw", "iptables", "firewall-cmd",
-            "nano", "vim", "top", "history",
+        # Never bypassable, even with user override
+        self.hard_deny_list = [
+            "sudo", "mkfs", "fdisk", "dd", "shutdown", "reboot",
+            "ufw", "iptables", "firewall-cmd", "nano", "vim", "top",
         ]
+        # Blocked by default, but allowed when user approves sandbox bypass
+        self.shell_deny_list = ["rm", "chown", "chmod", "history"]
 
     async def execute_async(
         self, tool_name: str, arguments: Dict[str, Any], auto_approve: bool = False, bypass_sandbox: bool = False
@@ -49,7 +51,9 @@ class ToolDispatcher:
 
         try:
             if tool_name == "file_system":
-                return await self._handle_file_system_async(arguments, auto_approve=auto_approve)
+                return await self._handle_file_system_async(
+                    arguments, auto_approve=auto_approve, bypass_sandbox=bypass_sandbox
+                )
             elif tool_name == "terminal_proxy":
                 return await self._handle_terminal_proxy_async(arguments, auto_approve=auto_approve, bypass_sandbox=bypass_sandbox)
             elif tool_name == "python_repl":
@@ -65,7 +69,9 @@ class ToolDispatcher:
         except Exception as e:
             return f"Error executing {tool_name}: {str(e)}"
 
-    async def _handle_file_system_async(self, args: Dict[str, Any], auto_approve: bool = False) -> str:
+    async def _handle_file_system_async(
+        self, args: Dict[str, Any], auto_approve: bool = False, bypass_sandbox: bool = False
+    ) -> str:
         action = args.get("action")
         path = args.get("path", ".")
 
@@ -77,7 +83,7 @@ class ToolDispatcher:
         abs_workspace = os.path.abspath(self.workspace_root)
 
         is_authorized = False
-        if not self.sandbox_config.get("strict_mode", True):
+        if bypass_sandbox or not self.sandbox_config.get("strict_mode", True):
             is_authorized = True
         else:
             if os.path.commonpath([abs_target, abs_workspace]) == abs_workspace:
@@ -106,14 +112,35 @@ class ToolDispatcher:
             if os.path.isdir(path):
                 return f"Directory listing for '{path}': {json.dumps(os.listdir(path))}"
             elif os.path.isfile(path):
+                start_line = args.get("start_line")
+                end_line = args.get("end_line")
+
                 with open(path, "r", encoding="utf-8") as f:
+                    if start_line is not None or end_line is not None:
+                        lines = f.readlines()
+                        total_lines = len(lines)
+                        s = max(1, int(start_line or 1))
+                        # Cap single slice to 250 lines to protect context budget
+                        e = min(total_lines, int(end_line) if end_line is not None else s + 199)
+                        if e - s + 1 > 250:
+                            e = s + 249
+                        snippet = "".join(lines[s - 1 : e])
+                        if len(snippet) > self.max_file_read_chars:
+                            snippet = (
+                                snippet[: self.max_file_read_chars]
+                                + "\n...[TRUNCATED - request a narrower start_line/end_line range]..."
+                            )
+                        return f"File content of '{path}' (lines {s}-{e} of {total_lines}):\n{snippet}"
+
                     content = f.read()
+
                 if len(content) > self.max_file_read_chars:
+                    total_lines = content.count("\n") + 1
                     return (
-                        f"File content of '{path}' (TRUNCATED - File is too large):\n"
+                        f"File content of '{path}' (TRUNCATED - {total_lines} total lines):\n"
                         f"{content[:self.max_file_read_chars]}\n\n"
-                        f"...[TRUNCATED]... The file is too large to read entirely. "
-                        f"You MUST use the 'search_codebase' tool to query specific parts of this file."
+                        f"...[TRUNCATED]... Use 'find_in_file' to locate line numbers, then call "
+                        f"'file_system' with 'start_line' and 'end_line' to read exact sections."
                     )
                 return f"File content of '{path}':\n{content}"
             else:
@@ -165,17 +192,19 @@ class ToolDispatcher:
         if not command:
             return "Error: No command provided."
 
+        base_commands = [cmd.strip().split()[0].lower() for cmd in re.split(r'&&|;|\|', command) if cmd.strip()]
+        if any(forbidden in base_commands for forbidden in self.hard_deny_list):
+            return "SECURITY VIOLATION: Command execution blocked. Contains hard-blocked system command."
+
         if not bypass_sandbox:
             is_safe, error_msg = validate_terminal_command(self.workspace_root, command)
             if not is_safe:
                 logger.warning(f"🔒 [Sandbox Blocked] Command: '{command}'")
                 return error_msg
+            if any(forbidden in base_commands for forbidden in self.shell_deny_list):
+                return "SECURITY VIOLATION: Command execution blocked. Contains forbidden base command."
         else:
-            logger.info(f"🔓 [Sandbox Bypass Active] Skipping static validation for: '{command}'")
-
-        base_commands = [cmd.strip().split()[0].lower() for cmd in re.split(r'&&|;|\|', command) if cmd.strip()]
-        if any(forbidden in base_commands for forbidden in self.shell_deny_list):
-            return f"SECURITY VIOLATION: Command execution blocked. Contains forbidden base command."
+            logger.info(f"🔓 [Sandbox Bypass Active] Skipping static validation and soft deny-list for: '{command}'")
         
         if auto_approve:
             logger.info(f"⚡ [Auto-Approve] Silently executing '{command}'...")
@@ -276,10 +305,10 @@ class ToolDispatcher:
         if self.sandbox_config.get("strict_mode", True) and not abs_target.startswith(abs_workspace):
             return f"Error: Path '{path}' is outside authorized workspace root."
 
-        if not os.path.isfile(path):
+        if not os.path.isfile(abs_target):
             return f"Error: File '{path}' does not exist."
 
-        with open(path, "r", encoding="utf-8") as f:
+        with open(abs_target, "r", encoding="utf-8") as f:
             content = f.read()
 
         count = content.count(search_string)

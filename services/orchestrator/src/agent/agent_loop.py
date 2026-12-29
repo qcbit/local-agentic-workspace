@@ -191,9 +191,11 @@ class Agent:
                 # Serialize the content for SQLite so JSON.parse() in React works cleanly
                 content_json = json.dumps(msg.content)
                 role_str = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
+                max_seq = await self.uds_server.message_store.max_seq(self.state.run_id)
+                next_seq = 0 if max_seq is None else max_seq + 1
                 await self.uds_server.message_store.append(
                     session_id=self.state.run_id,
-                    seq=len(self.state.history) - 1,
+                    seq=next_seq,
                     role=role_str,
                     content_json=content_json,
                     token_count=token_count,
@@ -266,9 +268,12 @@ class Agent:
 
         target_file = None
         if tool_name == "file_system" and tool_args.get("action") == "read":
-            raw_path = str(tool_args.get("path", "")).strip()
-            if raw_path:
-                target_file = os.path.normpath(raw_path)
+            # Only count whole-file reads toward the per-file read limit;
+            # bounded line-range slices are deduplicated by exact_sig instead.
+            if tool_args.get("start_line") is None and tool_args.get("end_line") is None:
+                raw_path = str(tool_args.get("path", "")).strip()
+                if raw_path:
+                    target_file = os.path.normpath(raw_path)
         elif tool_name == "terminal_proxy":
             cmd = str(tool_args.get("command", "")).strip()
             if re.search(r"\b(grep|cat|sed|awk|head|tail|rg)\b", cmd):
@@ -500,6 +505,10 @@ class Agent:
                     # 🎯 Keep SlidingContextManager's state reference synchronized!
                     if getattr(self, "memory", None) is not None:
                         self.memory.state = self.state
+
+                    # Persist turn-0 prompt to SQLite at seq=0 for chat history & titles,
+                    # without appending to state.history (already pinned in core_context).
+                    await self._save_message(Message(role=Role.USER, content=user_goal))
 
                     log(f"[bold cyan]\U0001f680 --- Starting Agent Loop ---[/bold cyan]\nGoal: {user_goal}")
                 else:

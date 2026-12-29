@@ -147,3 +147,54 @@ async def test_uds_history_lifecycle_and_active_session_deletion(uds_server_with
     # Verify both tables are empty for session_id
     assert await store.max_seq(session_id) is None
     assert await store.get_meta(session_id, "summary") is None
+
+@pytest.mark.asyncio
+async def test_turn_zero_user_goal_persisted_at_seq_zero_without_duplication(
+    uds_server_with_db, tmp_path: Path, monkeypatch
+):
+    """Verify turn-0 user_goal is saved at seq=0 for history/titles but not duplicated in LLM context."""
+    monkeypatch.setenv("ORCH_PERSIST", "1")
+    config = {"max_iterations": 5, "memory": {"max_tokens": 6000}}
+    agent = Agent(
+        llm_provider=DummyLLMProvider(),
+        config=config,
+        uds_server=uds_server_with_db,
+        workspace_root=str(tmp_path),
+        session_id="sess-turn-zero",
+    )
+
+    goal = "Inspect the scroll behavior in ChatPanel.tsx"
+    await agent.run(user_goal=goal, auto_approve=True)
+
+    # 1. SQLite has the user prompt at seq=0
+    db_path = tmp_path / ".agentic_workspace" / "db" / "orchestrator.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT seq, role, content FROM messages WHERE session_id = ? ORDER BY seq ASC",
+            ("sess-turn-zero",),
+        ).fetchall()
+
+    assert len(rows) >= 3
+    assert rows[0][0] == 0
+    assert rows[0][1] == "user"
+    assert json.loads(rows[0][2]) == goal
+
+    # 2. build_safe_context() includes user_goal exactly once (in core_context only)
+    context = agent.memory.build_safe_context(agent.state, system_prompt="System")
+    goal_occurrences = [m for m in context if m["role"] == "user" and m["content"] == goal]
+    assert len(goal_occurrences) == 1
+
+    # 3. Rehydrating into a fresh Agent promotes seq=0 to state.user_goal without duplicating it
+    restored_agent = Agent(
+        llm_provider=DummyLLMProvider(),
+        config=config,
+        uds_server=uds_server_with_db,
+        workspace_root=str(tmp_path),
+        session_id="sess-turn-zero",
+    )
+    await restored_agent.memory.rehydrate()
+
+    assert restored_agent.state.user_goal == goal
+    restored_ctx = restored_agent.memory.build_safe_context(restored_agent.state, system_prompt="System")
+    restored_goal_occurrences = [m for m in restored_ctx if m["role"] == "user" and m["content"] == goal]
+    assert len(restored_goal_occurrences) == 1
