@@ -601,7 +601,7 @@ class SlidingContextManager:
                     )
                 else:
                     obs_body = msg.content
-                    if len(obs_body) > max_chars:
+                    if getattr(msg, "name", None) != "review_plan" and len(obs_body) > max_chars:
                         obs_body = (
                             obs_body[:max_chars]
                             + f"\n\n[Truncated {len(obs_body) - max_chars} chars to fit context window. "

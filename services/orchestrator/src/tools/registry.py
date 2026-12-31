@@ -15,9 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 class ToolRegistry:
-    def __init__(self, uds_server=None, config: Optional[Dict[str, Any]] = None):
+    def __init__(self, uds_server=None, config: Optional[Dict[str, Any]] = None, agent_manager=None):
         self.uds_server = uds_server
         self.config = config or {}
+        self.agent_manager = agent_manager
+        self._tool_guards: Dict[str, tuple] = {}
 
         # Reuse existing loaded LanceDB/ONNX models from server to avoid double memory footprint
         if self.uds_server and hasattr(self.uds_server, "vector_store"):
@@ -220,6 +222,29 @@ class ToolRegistry:
                     "required": ["file_path", "search_string", "replace_string"],
                 },
             },
+            "review_plan": {
+                "name": "review_plan",
+                "description": (
+                    "Runs an independent, read-only critic agent against a drafted implementation plan "
+                    "to catch threshold collisions, variable math bugs, unmapped root causes, and missing "
+                    "edge-case tests before presenting the plan to the user."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plan_path": {
+                            "type": "string",
+                            "description": "Repo-relative path to the DRAFT plan Markdown file.",
+                        },
+                        "referenced_files": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional list of repo-relative source files referenced by the plan.",
+                        },
+                    },
+                    "required": ["plan_path"],
+                },
+            },
         }
 
         if self.uds_server is None:
@@ -364,12 +389,25 @@ class ToolRegistry:
                         args["command"] = args.pop(alias)
                         break
 
+        elif tool_name == "review_plan":
+            if "plan_path" not in args:
+                for alias in ("path", "file_path", "plan", "file"):
+                    if alias in args:
+                        args["plan_path"] = args.pop(alias)
+                        break
+
         return args
 
     def validate_tool_args(self, tool_name: str, tool_args: Dict[str, Any]) -> Optional[str]:
         """Validates tool_args against the tool's JSON schema and returns an actionable error hint if invalid."""
         if tool_name not in self.tools:
             return None
+
+        if tool_name in self._tool_guards:
+            predicate, error_msg = self._tool_guards[tool_name]
+            if not predicate(tool_args):
+                return f"Error: {error_msg}"
+
         schema = cast(dict, self.tools[tool_name]).get("parameters", {})
         props = schema.get("properties", {})
         required = schema.get("required", [])
@@ -408,6 +446,11 @@ class ToolRegistry:
     async def execute_tool_async(self, tool_name: str, arguments: dict) -> Optional[str]:
         try:
             arguments = self.canonicalize_tool_args(tool_name, arguments)
+
+            if tool_name in self._tool_guards:
+                predicate, error_msg = self._tool_guards[tool_name]
+                if not predicate(arguments):
+                    return f"Error: {error_msg}"
 
             if tool_name == "search_codebase":
                 return await self._search_codebase_async(arguments)
@@ -536,6 +579,14 @@ class ToolRegistry:
                 )
             elif tool_name == "find_in_file":
                 return self._find_in_file(arguments)
+            elif tool_name == "review_plan":
+                if not self.agent_manager:
+                    return "Error: AgentManager is not attached to ToolRegistry."
+                return await self.agent_manager.review_plan(
+                    plan_path=str(arguments.get("plan_path", "")),
+                    referenced_files=arguments.get("referenced_files"),
+                    base_registry=self,
+                )
             else:
                 return f"Tool {tool_name} not found."
 
@@ -585,3 +636,17 @@ class ToolRegistry:
             formatted.append(f"--- Result {i} (File: {file_path}) ---\n{content}\n")
 
         return "\n".join(formatted)
+
+    def set_tool_guard(self, tool_name: str, predicate, error_msg: str) -> None:
+        self._tool_guards[tool_name] = (predicate, error_msg)
+
+    def clone_subset(self, allowed_tools: set) -> "ToolRegistry":
+        clone = ToolRegistry.__new__(ToolRegistry)
+        clone.uds_server = self.uds_server
+        clone.config = self.config
+        clone.vector_store = self.vector_store
+        clone.search_manager = self.search_manager
+        clone.tools = {k: v for k, v in self.tools.items() if k in allowed_tools}
+        clone.agent_manager = None  # Prevents recursive review_plan calls
+        clone._tool_guards = {}
+        return clone
