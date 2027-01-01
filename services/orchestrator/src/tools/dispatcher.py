@@ -28,11 +28,13 @@ class ToolDispatcher:
         permission_callback=None,
         sandbox_config: Optional[Dict[str, Any]] = None,
         max_file_read_chars: int = 4000,
+        read_only: bool = False,
     ):
         self.uds_server = uds_server
         self.workspace_root = workspace_root or os.getcwd()
         self.permission_callback = permission_callback
         self.sandbox_config = sandbox_config or {}
+        self.read_only = read_only
         self.max_file_read_chars = max_file_read_chars
         # Never bypassable, even with user override
         self.hard_deny_list = [
@@ -48,6 +50,9 @@ class ToolDispatcher:
         logger.info(
             f"🔧 [Tool Call] Dispatching '{tool_name}' with args: {arguments} (Auto-Approve: {auto_approve})"
         )
+
+        if self.read_only and tool_name in ("terminal_proxy", "apply_inline_diff", "python_repl"):
+            return f"Error: Tool '{tool_name}' is disabled in read-only mode."
 
         try:
             if tool_name == "file_system":
@@ -147,6 +152,9 @@ class ToolDispatcher:
                 return f"Error: Path '{path}' does not exist."
 
         elif action == "write":
+            if self.read_only:
+                return "Error: 'file_system' write action is disabled in read-only mode."
+
             content = args.get("content", "")
 
             if auto_approve:
@@ -302,7 +310,7 @@ class ToolDispatcher:
             expanded_path = os.path.join(self.workspace_root, expanded_path)
         abs_target = os.path.abspath(expanded_path)
         abs_workspace = os.path.abspath(self.workspace_root)
-        if self.sandbox_config.get("strict_mode", True) and not abs_target.startswith(abs_workspace):
+        if self.sandbox_config.get("strict_mode", True) and os.path.commonpath([abs_target, abs_workspace]) != abs_workspace:
             return f"Error: Path '{path}' is outside authorized workspace root."
 
         if not os.path.isfile(abs_target):

@@ -70,10 +70,10 @@ for path in (src_dir, workspace_root):
 # does not naturally know about the services directory
 # until the internal sys.path.insert logic executes.
 from rag.vector_store import LocalVectorStore
-from services.orchestrator.src.agent.agent_loop import Agent, Message, Role
-from services.orchestrator.src.llm.provider import UniversalLLMProvider
+from services.orchestrator.src.agent.agent_loop import Agent 
+from services.orchestrator.src.agent.agent_manager import AgentManager
 from services.orchestrator.src.llm.tracing import setup_phoenix_tracing
-from services.orchestrator.src.logging.log_filter import scrub_secrets_from_string, SecretRedactingFilter
+from services.orchestrator.src.logging.log_filter import scrub_secrets_from_string
 from services.orchestrator.src.memory.persistence import MessageStore
 from services.orchestrator.src.memory.semantic_graph import SemanticGraphStore
 
@@ -254,24 +254,39 @@ class JsonRpcUdsServer:
         self.semantic_graph = SemanticGraphStore(workspace_root=workspace_root)
         self.pending_requests: Dict[str, asyncio.Future] = {}
         self.active_writer: Optional[asyncio.StreamWriter] = None
-        self.persistent_agent: Optional[Agent] = None
         self.sync_queue: asyncio.Queue[Tuple[str, str, str]] = asyncio.Queue()
         self.sync_task = None
+        self.agent_manager = AgentManager(
+            uds_server=self,
+            config=self.config,
+            workspace_root=self.workspace_root,
+        )
         self.active_agent_task: Optional[asyncio.Task] = None
         self._session_reasoning_effort: Optional[str] = None
+
+    @property
+    def persistent_agent(self) -> Optional[Agent]:
+        return self.agent_manager.agents.get("primary")
+
+    @persistent_agent.setter
+    def persistent_agent(self, agent: Optional[Agent]) -> None:
+        if agent is None:
+            self.agent_manager.agents.pop("primary", None)
+        else:
+            self.agent_manager.agents["primary"] = agent
 
     def register_notification_handler(self, method_name: str, callback_coroutine):
         """Registers an async callback for a specific incoming notification."""
         self.notification_handlers[method_name] = callback_coroutine
 
     async def _cancel_active_task(self) -> None:
-        """Cancels the currently running agent task and clears pending requests."""
-        if self.persistent_agent and hasattr(self.persistent_agent, "state"):
-            self.persistent_agent.state.is_canceled = True
+        await self.agent_manager.cancel_all()
+
         for rid, future in list(self.pending_requests.items()):
             if not future.done():
                 future.set_result({"status": "denied", "content": "Action Blocked: Task was canceled."})
         self.pending_requests.clear()
+
         if self.active_agent_task and not self.active_agent_task.done():
             self.active_agent_task.cancel()
             try:
@@ -442,6 +457,7 @@ class JsonRpcUdsServer:
                 profile_settings
             )
         save_config(self.config)
+        self.agent_manager.config = self.config
         self.persistent_agent = None
         setup_logging(self.config)
 
@@ -538,9 +554,13 @@ class JsonRpcUdsServer:
                     return self._error_response(req_id, -32000, f"Agent execution error: {str(e)}")
                     
             elif method == "cancel_agent_task":
-                if not self.persistent_agent and not self.active_agent_task:
+                if (
+                    not self.persistent_agent
+                    and not self.active_agent_task
+                    and not self.agent_manager.active_tasks
+                ):
                     return self._error_response(req_id, -32000, "No active agent session.")
-                
+
                 logger.info("🛑 Emergency brake pulled via request! Stopping agent loop...")
                 await self._cancel_active_task()
                 return self._success_response(req_id, {"status": "canceled"})
@@ -818,53 +838,18 @@ class JsonRpcUdsServer:
         logger.info(f"🗑️ [IPC] delete_file called for: {file_path} (deleted={deleted})")
         return {"status": "success", "deleted_path": file_path, "deleted": bool(deleted)}
 
-    def _ensure_agent(self, session_id: Optional[str] = None):
-        """Initializes the persistent agent if it doesn't exist."""
-        agent = self.persistent_agent
-        if agent is not None:
-            # Sync the session_id to the existing agent if we are starting a new session
-            if session_id and not agent.state.history:
-                agent.state.run_id = session_id
-            return
+    def _ensure_agent(self, session_id: Optional[str] = None) -> Agent:
+        """Initializes or retrieves the primary persistent agent via AgentManager."""
+        self.agent_manager.config = self.config
+        agent = self.agent_manager.get_or_create("primary", session_id=session_id)
 
-        active_profile_name = self.config.get("active_profile", "home")
-        profiles = self.config.get("profiles", {})
-        active_config = profiles.get(active_profile_name, self.config) if isinstance(profiles, dict) else self.config
-        
-        llm_config = active_config.get("llm", active_config)
-        endpoint = (llm_config.get("endpoint_url") or llm_config.get("endpoint") or 
-                   self.config.get("endpoint_url") or self.config.get("endpoint"))
-        model_name = (llm_config.get("model_name") or llm_config.get("model") or 
-                     self.config.get("model_name") or self.config.get("model"))
-        api_key = (llm_config.get("apiKey") or llm_config.get("api_key") or 
-                  self.config.get("apiKey") or self.config.get("api_key"))
-        # Explicitly widen: mypy infers this variable as `str` from the
-        # `self._session_reasoning_effort` branch below, which makes the
-        # blank-normalizing `or None` assignment later in this block invalid.
-        reasoning_effort: Optional[str]
-        if self._session_reasoning_effort is not None:
-            reasoning_effort = self._session_reasoning_effort
-        else:
-            reasoning_effort = (llm_config.get("reasoning_effort") or llm_config.get("thinking_level") or
-                                llm_config.get("thinkingLevel") or
-                                self.config.get("reasoning_effort") or self.config.get("thinking_level"))
-        if reasoning_effort is not None:
-            reasoning_effort = str(reasoning_effort).strip() or None
+        if session_id and not agent.state.history:
+            agent.state.run_id = session_id
 
-        if endpoint and endpoint.endswith("11434"):
-            endpoint = f"{endpoint}/v1/chat/completions"
+        if self._session_reasoning_effort is not None and hasattr(agent, "llm_provider"):
+            agent.llm_provider.reasoning_effort = self._session_reasoning_effort
 
-        llm = UniversalLLMProvider(endpoint_url=endpoint, model=model_name, api_key=api_key,
-                                   reasoning_effort=reasoning_effort)
-        
-        # workspace_root is defined globally at the top of uds_server.py
-        self.persistent_agent = Agent(
-            llm_provider=llm, 
-            config=active_config, 
-            uds_server=self, 
-            workspace_root=workspace_root,
-            session_id=session_id
-        )
+        return agent
 
     async def _run_agent_async(
         self,
@@ -876,9 +861,7 @@ class JsonRpcUdsServer:
     ):
         """Asynchronously instantiates and runs the agent."""
         await self._cancel_active_task()
-        self._ensure_agent(session_id=session_id)
-
-        agent = self.persistent_agent
+        agent = self._ensure_agent(session_id=session_id)
         assert agent is not None
 
         if session_id and not agent.state.history:
@@ -1036,22 +1019,13 @@ async def handle_terminal_error(params: dict):
     # Initialize a fresh Agent instance for this background task
     # Note: Ensure you import Agent and OllamaProxyProvider at the top of your file if not already there
     try:
-        active_profile_name = server.config.get("active_profile", "home")
-        active_config = server.config.get("profiles", {}).get(active_profile_name, {})
-        llm = UniversalLLMProvider(
-            endpoint_url=active_config.get("llm", {}).get("endpoint_url"),
-            model=active_config.get("llm", {}).get("model_name")
-        )
         await server._cancel_active_task()
-        agent = Agent(llm_provider=llm, config=active_config, uds_server=server)
-        logger.info("🧠 [Proactive AI] Spinning up background agent to deduce a fix...")
-        task = asyncio.create_task(agent.run(goal))
-        server.active_agent_task = task
-        try:
-            await task
-        finally:
-            if server.active_agent_task is task:
-                server.active_agent_task = None
+        await server.agent_manager.run_ephemeral(
+            agent_type="primary",
+            goal=goal,
+            base_registry=None,
+            auto_approve=False,
+        )
     except Exception as e:
         logger.error(f"Failed to start proactive agent: {e}")
 
