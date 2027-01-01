@@ -25,6 +25,12 @@ Before marking any multi-step implementation plan as `PROPOSED` or requesting us
   - **One multi-turn scenario test** exercising the interaction between fixes.
   - **One hard invariant assertion** matching each Acceptance Criterion across boundary conditions.
 
+## Plan Review Gate (A2A)
+- Write multi-step implementation plans to disk with `Status: DRAFT` first.
+- Before marking a plan `PROPOSED` or requesting user approval, call `review_plan(plan_path, referenced_files)`.
+- Fix every concrete defect returned and re-run `review_plan` once if needed.
+- If `REVIEW_CAP_REACHED` is returned, stop revising and present the plan alongside the unresolved defects to the user.
+
 ## Knowledge Base (Obsidian LLM Wiki)
 This repository maintains an in-repo Obsidian LLM Wiki at `docs/wiki/`.
 - **Entry point:** Read `docs/wiki/index.md` first when you need architectural context, design decisions, or known pitfalls.

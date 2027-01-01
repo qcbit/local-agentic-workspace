@@ -3,7 +3,7 @@ import inspect
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 import uuid
 
 from loguru import logger
@@ -76,7 +76,10 @@ class Agent:
         workspace_root: Optional[str] = None,
         permission_callback=None,
         session_id: Optional[str] = None,
+        read_only: bool = False,
+        agent_manager=None,
     ):
+        self.agent_id_str = "Primary"
         self.llm_provider = llm_provider
         self.uds_server = uds_server
         self.workspace_root = workspace_root or os.getcwd()
@@ -100,8 +103,9 @@ class Agent:
             permission_callback=permission_callback,
             sandbox_config=self.sandbox_config,
             max_file_read_chars=dynamic_char_limit,
+            read_only=read_only,
         )
-        self.tool_registry = ToolRegistry(uds_server=uds_server, config=config)
+        self.tool_registry = ToolRegistry(uds_server=uds_server, config=config, agent_manager=agent_manager)
         self.max_iterations = config.get("max_iterations", 25)
 
         # ------------------------------------------------------------------
@@ -309,6 +313,25 @@ class Agent:
             )
         return None
 
+    def _build_system_prompt(self, tool_descriptions: str) -> str:
+        """Default Layer 1 system prompt assembly. Subclasses may override."""
+        from services.orchestrator.src.prompts import load_prompt
+
+        _system_tpl = load_prompt("agent_system_v1")
+        system_prompt = _system_tpl.format(
+            tool_descriptions=tool_descriptions,
+            workspace_root=self.workspace_root,
+        )
+
+        for instructions_file in ("AGENTS.md", "CLAUDE.md"):
+            instructions_path = os.path.join(self.workspace_root, instructions_file)
+            if os.path.isfile(instructions_path):
+                with open(instructions_path, "r", encoding="utf-8") as f:
+                    system_prompt += f"\n\nPROJECT INSTRUCTIONS ({instructions_file}):\n{f.read().strip()}"
+                break
+
+        return system_prompt
+
     async def reason(
         self,
         context: List[Dict[str, str]],
@@ -357,7 +380,7 @@ class Agent:
                 span=llm_span,
             )
 
-        logger.info(f"\U0001f9e0 [Reasoning] LLM Output:\n{raw_response}")
+        logger.info(f"\U0001f9e0 [{self.agent_id_str}] LLM Output:\n{raw_response}")
 
         clean_response = raw_response.strip()
 
@@ -393,6 +416,7 @@ class Agent:
         auto_approve: bool = False,
         workflow_config: Optional[Dict[str, Any]] = None,
         history_payload: Optional[list] = None,
+        status_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> AgentState:
         with tracer.start_as_current_span("agent_execution_loop") as parent_span:
             self.auto_approve = auto_approve
@@ -549,7 +573,7 @@ class Agent:
             my_run_id = self.state.run_id
             task_success = False
 
-            with logger.contextualize(run_id=self.state.run_id):
+            with logger.contextualize(run_id=self.state.run_id, agent_id=self.agent_id_str):
                 budget_exhausted = False
                 if hasattr(self.tool_registry, "get_formatted_tool_descriptions"):
                     tool_descriptions = self.tool_registry.get_formatted_tool_descriptions()
@@ -558,21 +582,7 @@ class Agent:
                         [f"- {name}: {info['description']}" for name, info in self.tool_registry.tools.items()]  # type: ignore
                     )
 
-                # --- Load system prompt from external template file ---
-                from services.orchestrator.src.prompts import load_prompt
-
-                _system_tpl = load_prompt("agent_system_v1")
-                system_prompt = _system_tpl.format(
-                    tool_descriptions=tool_descriptions,
-                    workspace_root=self.workspace_root,
-                )
-
-                for instructions_file in ("AGENTS.md", "CLAUDE.md"):
-                    instructions_path = os.path.join(self.workspace_root, instructions_file)
-                    if os.path.isfile(instructions_path):
-                        with open(instructions_path, "r", encoding="utf-8") as f:
-                            system_prompt += f"\n\nPROJECT INSTRUCTIONS ({instructions_file}):\n{f.read().strip()}"
-                        break
+                system_prompt = self._build_system_prompt(tool_descriptions)
 
                 if getattr(self.state, "workflow_context", None):
                     ctx = self.state.workflow_context
@@ -697,6 +707,15 @@ class Agent:
                             else:
                                 volatile_state += "WARNING: Context window is nearly full. You MUST use precise tools (e.g., extract_code_structure, apply_inline_diff) and avoid large codebase searches or full file reads."
 
+                        if (
+                            self.state.iterations > 0
+                            and self.state.iterations == self.state.max_iterations - 1
+                        ):
+                            volatile_state += (
+                                "\nFINAL ITERATION WARNING: This is your last turn. Do NOT call any more "
+                                "read/search tools. You MUST call `finish_task` NOW with your best result "
+                                "based on what you have already verified."
+                            )
                         # 🎯 INVERT PROMPT STRUCTURE: Place the JSON contract at the absolute end
                         volatile_state += (
                             "\n\nFINAL DIRECTIVE: Your output MUST be a single valid JSON object with EXACTLY these keys: "
@@ -848,6 +867,8 @@ class Agent:
                             await self.uds_server.send_notification(
                                 "agent_status", {"status": "thinking", "message": reasoning}
                             )
+                        elif status_callback:
+                            await status_callback(reasoning)
 
                         log(f"[bold yellow]\U0001f527 [Dispatching][/bold yellow] {tool_name} with args: {tool_args}")
 
@@ -964,7 +985,7 @@ class Agent:
                         # --- PRE-LLM TRUNCATION SHIELD (Moved here) ---
                         cptr = getattr(self.memory, "chars_per_token", 3.5)
                         max_obs_chars = int(self.memory.max_tokens * cptr * 0.4)
-                        if len(obs_str) > max_obs_chars:
+                        if tool_name != "review_plan" and len(obs_str) > max_obs_chars:
                             truncated_obs = obs_str[: max(0, max_obs_chars - 300)]
                             truncated_obs += (
                                 "\n\n... [SYSTEM WARNING: Observation truncated due to context limits. "
