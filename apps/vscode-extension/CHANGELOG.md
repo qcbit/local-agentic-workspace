@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/qcbit/local-agentic-workspace/compare/v0.21.1...v0.22.0) (2027-01-01)
+
+
+### Features
+
+* **agents:** trigger new release ([ede45f0](https://github.com/qcbit/local-agentic-workspace/commit/ede45f0a457e2d336ab7d69cf0f571e8b0690c2c))
+
 ## [0.21.1](https://github.com/qcbit/local-agentic-workspace/compare/v0.21.0...v0.21.1) (2026-12-28)
 
 
